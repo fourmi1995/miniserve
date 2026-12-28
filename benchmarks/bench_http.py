@@ -143,14 +143,17 @@ async def main_async(args) -> Dict:
     prompts = [p.text for p in build_prompts(n=args.num_requests, seed=0)]
     levels = [int(x) for x in args.concurrency.split(",")]
     rows: List[Dict[str, float]] = []
+    url = args.url.rstrip("/")
+    if not url.endswith("/v1/chat/completions"):
+        url = url + "/v1/chat/completions"
     for c in levels:
         # warmup：同并发跑一遍小批，让 GPU 频率与连接池就绪
         if args.warmup > 0:
-            await _run_level(args.url, args.model, prompts[: min(len(prompts), c)],
+            await _run_level(url, args.model, prompts[: min(len(prompts), c)],
                              args.max_tokens, c)
         best: Optional[Dict[str, float]] = None
         for _ in range(args.repeats):
-            row = await _run_level(args.url, args.model, prompts, args.max_tokens, c)
+            row = await _run_level(url, args.model, prompts, args.max_tokens, c)
             if best is None or row["wall_s"] < best["wall_s"]:
                 best = row
         assert best is not None
