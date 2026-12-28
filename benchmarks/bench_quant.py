@@ -1,15 +1,13 @@
 """量化精度实验（Phase 5）：perplexity 变化 + 32-token 贪心一致率。
 
-用法：
-  python benchmarks/bench_quant.py \
-      --model /root/models/Qwen2.5-1.5B-Instruct \
-      --quant-dir /root/models/Qwen2.5-1.5B-W4A16 \
-      --out benchmarks/results/quant.json
+⚠️ **必须分两个进程跑**（`--tag fp16` 与 `--tag w4a16`）：
+    python benchmarks/bench_quant.py --tag fp16  --out benchmarks/results/quant_fp16.json
+    python benchmarks/bench_quant.py --tag w4a16 --out benchmarks/results/quant_w4a16.json
+    python benchmarks/bench_quant.py --compare           # 合并两个 json 出表
 
-输出三张表：
-1. 显存：fp16 / W4A16（权重 + 峰值）
-2. 速度：TTFT / TPOT / 吞吐（同 batch 同 prompt 集）
-3. 精度：perplexity 相对变化 + 32-token 贪心一致率
+原因：同一个进程里先后加载 fp16 与量化模型，PyTorch 的缓存分配器会把上一轮的
+块留在显存里，`max_memory_allocated` 的峰值就不准（实测 w4a16 会虚报到 5.4GB）。
+分进程才能拿到干净的峰值。
 """
 
 from __future__ import annotations
@@ -64,8 +62,31 @@ def main():
     ap.add_argument("--model", default="/root/models/Qwen2.5-1.5B-Instruct")
     ap.add_argument("--quant-dir", default="/root/models/Qwen2.5-1.5B-W4A16")
     ap.add_argument("--max-new-tokens", type=int, default=32)
-    ap.add_argument("--out", default=str(WORKLOAD_DIR / "results" / "quant.json"))
+    ap.add_argument("--tag", choices=["fp16", "w4a16"], default=None)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--compare", action="store_true",
+                    help="合并 quant_fp16.json 与 quant_w4a16.json 出对比表")
     args = ap.parse_args()
+
+    res_dir = WORKLOAD_DIR / "results"
+    if args.compare:
+        fp16 = json.loads((res_dir / "quant_fp16.json").read_text(encoding="utf-8"))
+        w4 = json.loads((res_dir / "quant_w4a16.json").read_text(encoding="utf-8"))
+        n_match = sum(1 for a, b in zip(fp16["outputs"], w4["outputs"]) if a == b)
+        tok_match = sum(1 for a, b in zip(fp16["outputs"], w4["outputs"]) for x, y in zip(a, b) if x == y)
+        tok_total = sum(len(a) for a in fp16["outputs"])
+        ppl_delta = (w4["ppl"] - fp16["ppl"]) / fp16["ppl"] * 100
+        payload = {
+            "ppl_delta_pct": round(ppl_delta, 2),
+            "seq_match_8x32": f"{n_match}/8",
+            "token_match": f"{tok_match}/{tok_total}",
+            "fp16": {k: v for k, v in fp16.items() if k != "outputs"},
+            "w4a16": {k: v for k, v in w4.items() if k != "outputs"},
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        (res_dir / "quant.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("wrote", res_dir / "quant.json")
+        return
 
     from transformers import AutoTokenizer
     from miniserve.config import EngineConfig, ModelConfig, SchedulerConfig
@@ -74,101 +95,62 @@ def main():
     from miniserve.engine import LLMEngine
     from miniserve.model import ops
 
+    tag = args.tag
+    if tag is None:
+        raise SystemExit("必须指定 --tag fp16|w4a16（或 --compare）；分进程跑才能拿到干净的显存峰值")
+    mdir = args.model if tag == "fp16" else args.quant_dir
+
+    torch.cuda.reset_peak_memory_stats()
     tok = AutoTokenizer.from_pretrained(args.model)
     mc = ModelConfig.from_pretrained(args.model)
     prompt_ids = [tok.encode(p.text, add_special_tokens=True) for p in build_prompts(n=20, seed=0)]
     eval_ids = torch.tensor([tok.encode(EVAL_TEXT, add_special_tokens=False)], device="cuda")
-
     ops.set_triton(torch.cuda.is_available())
 
-    def load(mdir):
-        weights, quant, gs = load_model_dir(mdir)
-        weights = {k: v.cuda() for k, v in weights.items()}
-        if quant is not None:
-            quant = {k: (a.cuda(), b.cuda()) for k, (a, b) in quant.items()}
-        return weights, quant, gs
+    t0 = time.perf_counter()
+    weights, quant, gs = load_model_dir(mdir)
+    weights = {k: v.cuda() for k, v in weights.items()}
+    if quant is not None:
+        quant = {k: (a.cuda(), b.cuda()) for k, (a, b) in quant.items()}
+    model = Qwen2ForCausalLM(mc, weights, device=torch.device("cuda"), quantized=quant, quant_group_size=gs)
+    cfg = EngineConfig(model=mc,
+                       scheduler=SchedulerConfig(max_num_batched_tokens=2048, max_num_sequences=32),
+                       dtype="float16", device="cuda")
+    cfg.cache.block_size = 16
+    cfg.cache.num_gpu_blocks = 512
+    eng = LLMEngine(cfg, model)
+    load_s = time.perf_counter() - t0
 
-    def build(mdir):
-        w, q, gs = load(mdir)
-        model = Qwen2ForCausalLM(mc, w, device=torch.device("cuda"), quantized=q, quant_group_size=gs)
-        cfg = EngineConfig(model=mc,
-                           scheduler=SchedulerConfig(max_num_batched_tokens=2048, max_num_sequences=32),
-                           dtype="float16", device="cuda")
-        cfg.cache.block_size = 16
-        cfg.cache.num_gpu_blocks = 512
-        eng = LLMEngine(cfg, model)
-        return model, eng
+    p = compute_ppl(model, eval_ids)
+    with torch.no_grad():
+        outs = [o.token_ids for o in eng.generate(prompt_ids[:8], max_new_tokens=args.max_new_tokens)]
 
-    results = {}
-    for tag, mdir in (("fp16", args.model), ("w4a16", args.quant_dir)):
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        t0 = time.perf_counter()
-        model, eng = build(mdir)
-        load_s = time.perf_counter() - t0
-
-        # ---- perplexity ----
-        p = compute_ppl(model, eval_ids)
-
-        # ---- 生成一致率 ----
-        with torch.no_grad():
-            base_model = None
-            outs = [o.token_ids for o in eng.generate(prompt_ids[:8], max_new_tokens=args.max_new_tokens)]
-        if tag == "fp16":
-            ref_outs = outs
-
-        # ---- 速度（batch=8 并发）----
-        seqs = [eng.add_request(ids, args.max_new_tokens, None, None) for ids in prompt_ids[:8]]
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        eng.run()
-        torch.cuda.synchronize()
-        wall = time.perf_counter() - t0
-        total_out = sum(s.num_output_tokens for s in seqs)
-        peak = torch.cuda.max_memory_allocated() / 1024**2
-
-        results[tag] = {
-            "load_s": round(load_s, 2),
-            "ppl": round(p, 4),
-            "ppl_float": p,
-            "ttft_ms": round(statistics.median(s.ttft_ms for s in seqs), 2),
-            "tpot_ms": round(statistics.median(s.tpot_ms for s in seqs), 2),
-            "throughput_tok_s": round(total_out / wall, 2),
-            "peak_mb": round(peak, 1),
-            "match32": None,      # 填在下面
-            "outputs": outs,
-        }
-        print(f"[{tag}] ppl={p:.4f} load={load_s:.1f}s thr={total_out/wall:.1f} "
-              f"tpot={results[tag]['tpot_ms']:.1f}ms peak={peak:.0f}MB", flush=True)
-
-    # 一致率
-    n_match = sum(1 for a, b in zip(results["fp16"]["outputs"], results["w4a16"]["outputs"]) if a == b)
-    tok_match = 0
-    tok_total = 0
-    for a, b in zip(results["fp16"]["outputs"], results["w4a16"]["outputs"]):
-        for x, y in zip(a, b):
-            tok_total += 1
-            if x == y:
-                tok_match += 1
-    results["w4a16"]["match32"] = f"{n_match}/8"
-    results["w4a16"]["token_match"] = f"{tok_match}/{tok_total}"
-    ppl_delta = (results["w4a16"]["ppl"] - results["fp16"]["ppl"]) / results["fp16"]["ppl"] * 100
+    seqs = [eng.add_request(ids, args.max_new_tokens, None, None) for ids in prompt_ids[:8]]
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    eng.run()
+    torch.cuda.synchronize()
+    wall = time.perf_counter() - t0
+    total_out = sum(s.num_output_tokens for s in seqs)
+    peak = torch.cuda.max_memory_allocated() / 1024**2
 
     payload = {
-        "model": args.model,
-        "quant_dir": args.quant_dir,
-        "max_new_tokens": args.max_new_tokens,
-        "ppl_eval_text_chars": len(EVAL_TEXT),
-        "ppl_delta_pct": round(ppl_delta, 2),
-        "seq_match_8x32": f"{n_match}/8",
-        "token_match": f"{tok_match}/{tok_total}",
-        "fp16": {k: v for k, v in results["fp16"].items() if k != "outputs"},
-        "w4a16": {k: v for k, v in results["w4a16"].items() if k != "outputs"},
+        "tag": tag,
+        "load_s": round(load_s, 2),
+        "ppl": round(p, 4),
+        "ttft_ms": round(statistics.median(s.ttft_ms for s in seqs), 2),
+        "tpot_ms": round(statistics.median(s.tpot_ms for s in seqs), 2),
+        "throughput_tok_s": round(total_out / wall, 2),
+        "peak_mb": round(peak, 1),
+        "kv_pool_mb": round(eng.kv_pool.kv_bytes() / 1024**2, 1),
+        "outputs": outs,
     }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("wrote", args.out)
+    print(f"[{tag}] ppl={p:.4f} load={load_s:.1f}s thr={total_out/wall:.1f} "
+          f"tpot={payload['tpot_ms']:.1f}ms peak={peak:.0f}MB", flush=True)
+    out = Path(args.out or res_dir / f"quant_{tag}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("wrote", out)
 
 
 if __name__ == "__main__":
