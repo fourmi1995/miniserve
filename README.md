@@ -13,21 +13,54 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| Phase 0 | 固定 prompt 集 + 统一计分板（TTFT / TPOT / 吞吐 / 显存） | 代码完成，GPU 基线数据待在 3080Ti 上采集 |
-| Phase 1 | 手写 Qwen2 decoder + 最简串行引擎，greedy 逐 token 对齐 HF | 已完成（CPU 小模型回归测试 4/4 通过） |
+| Phase 0 | 固定 prompt 集 + 统一计分板（TTFT / TPOT / 吞吐 / 显存） | 已完成（GPU 基线已采集） |
+| Phase 1 | 手写 Qwen2 decoder + 最简串行引擎，greedy 逐 token 对齐 HF | 已完成（GPU 验证通过） |
 | Phase 2 | Paged KV Cache（block allocator + 块表） | 规划中 |
 | Phase 3 | continuous batching / chunked prefill / 抢占 | 规划中 |
 | Phase 4 | Triton kernel：RMSNorm、融合 RoPE/SwiGLU、split-KV flash decoding、CUDA Graph | 规划中 |
 | Phase 5 | W4A16 量化、int8 KV、prefix cache（可选） | 规划中 |
 | Phase 6 | FastAPI SSE 服务、三方对照（MiniServe / HF / vLLM）、README 与实测数据 | 规划中 |
 
-**已验证**（本机 macOS CPU，2 层随机权重小模型，fp32）：
-- prefill / decode（走 KV cache）的 logits 与 HF 最大差异 < 1e-4；
-- greedy 生成 16 个 token 与 HF `generate()` 逐 id 完全一致；
-- `LLMEngine.generate()` 端到端 greedy 与 HF 一致，并返回 TTFT / TPOT 计时。
+**已验证**（RTX 3080Ti，Qwen2.5-1.5B-Instruct，fp16）：
 
-> 说明：真实 Qwen2.5-1.5B 在 RTX 3080Ti 上的性能数字尚未采集，本仓库不放任何未实测的指标。
-> 采集后在 `benchmarks/results/` 落 JSON，并在本节补表格。
+| 验证项 | 结果 |
+|---|---|
+| 1.5B fp16 prefill logits vs HF | top-5 完全一致，max diff 0.021 |
+| 1.5B fp16 · 20 条 prompt · greedy 16 token | 17/20，3 个差异全部是 top1-top2 gap ≈ 0 的并列位置 |
+| 0.5B fp32 · 20 条 prompt · greedy | 20/20 逐 token 完全一致 |
+| CPU 小模型（2 层随机权重，fp32） | 4 个 pytest 用例全绿 |
+
+> **fp16 并列位置的处理**：fp16 精度下约 1% 的解码位置 top1/top2 logit 完全相等，
+> 此时 argmax 取谁都取决于 kernel 的归约顺序（HF 自己的 prefill 前向与 generate 也不一致）。
+> 所以验收判据是「fp32 必须 20/20；fp16 的差异必须全部落在 gap ≤ 0.0156 的并列位置」。
+> 详见 [docs/design.md](docs/design.md)。
+
+## 基线数据（Phase 0）
+
+环境：RTX 3080Ti 12GB（sm_86）、驱动 595.80、CUDA 13.2、torch 2.13.0+cu132、transformers 5.27.1。
+模型 Qwen2.5-1.5B-Instruct fp16（3.31 GiB），20 条 prompt，max_new_tokens=32，warmup=2，repeats=3，
+取中位数那一轮。原始 JSON 见 `benchmarks/results/`。
+
+| backend | batch | TTFT (ms) | TPOT (ms) | e2e p50 (ms) | e2e p99 (ms) | 吞吐 (tok/s) | peak alloc (MB) | reserved (MB) |
+|---|---|---|---|---|---|---|---|---|
+| hf (sdpa) | 1 | 30.75 | 29.01 | 930.7 | 977.2 | 34.15 | 2974 | 3192 |
+| miniserve | 1 | 29.99 | 27.25 | 878.5 | 916.8 | 36.26 | 3429 | 3594 |
+
+**怎么读这组数**：
+
+- 两者同量级（MiniServe 略快 ~6%，属噪声级），说明 Phase 1 的「朴素实现」没有明显性能损失，
+  后续所有优化都从这个基线出发。
+- **TPOT ≈ 27 ms/token**。1.5B fp16 权重 3.3GB，理论下限 = 3.3GB / 912GB/s ≈ 3.6 ms；
+  实测 27 ms 是下限的 7.5 倍 —— 差距来自 PyTorch eager 的逐层 kernel launch 开销、
+  以及 attention 的 fp32 物化（`[b,h,q,kv]` 中间矩阵）。这正是 Phase 4 Triton kernel
+  和 CUDA Graph 要解决的问题，**有明确的优化空间和量化目标**。
+- MiniServe 显存多 455MB：`SimpleKVCache` 用 `torch.cat` 拼接且没有预分配，还有 fp32 的
+  attention 中间量 —— Phase 2 的 Paged KV 会把它压下去。
+- `batch_size` 只对 HF 有效（按 chunk 串行调用）；MiniServe 目前是**纯串行**，
+  `batch_size` 字段记录了但不起作用。
+
+> 说明：只采了 batch=1。batch=4/8 的组要在 Phase 3 continuous batching 之后才有意义
+> （当前 MiniServe 不支持真 batch），届时再补齐同表对照。
 
 ## Non-goals
 
