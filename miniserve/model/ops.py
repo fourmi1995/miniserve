@@ -258,6 +258,7 @@ if TRITON_AVAILABLE:
         stride_vb, stride_vs, stride_vh,
         stride_btn, stride_btb,
         stride_pn, stride_ph, stride_ps,
+        stride_mn, stride_mh, stride_ms,
         stride_sb, stride_ss, stride_sh,
         n_rep,
         sm_scale,
@@ -321,13 +322,12 @@ if TRITON_AVAILABLE:
             acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
             m_i = m_new
 
-        # 存未归一化的 acc + m + l，第二段在 torch 里做（张量很小，没必要再写一个 kernel）
-        tl.store(PART_M + (seq * stride_pn + head * stride_ph + split * stride_ps), m_i)
-        tl.store(PART_L + (seq * stride_pn + head * stride_ph + split * stride_ps), l_i)
-        tl.store(
-            PART_ACC + ((seq * stride_pn + head * stride_ph + split * stride_ps) * BLOCK_D) + offs_d,
-            acc,
-        )
+        # acc 的步长（4 维：N,H,S,D）与 m/l 的步长（3 维：N,H,S）不同，必须分开传
+        acc_off = seq * stride_pn + head * stride_ph + split * stride_ps
+        ml_off = seq * stride_mn + head * stride_mh + split * stride_ms
+        tl.store(PART_M + ml_off, m_i)
+        tl.store(PART_L + ml_off, l_i)
+        tl.store(PART_ACC + acc_off + offs_d, acc)
 
 
 def paged_flash_decode(
@@ -393,6 +393,7 @@ def paged_flash_decode(
             v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
             bt.stride(0), bt.stride(1),
             part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
+            part_m.stride(0), part_m.stride(1), part_m.stride(2),
             s_sb, s_ss, s_sh,
             n_rep,
             sm_scale,
