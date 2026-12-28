@@ -117,6 +117,10 @@ def test_greedy_generation_matches_hf(tiny_model_dir):
             max_new_tokens=16,
             do_sample=False,
             use_cache=True,
+            # 关键：Qwen 官方的 generation_config.json 里 repetition_penalty=1.1，
+            # generate() 即使 greedy 也会应用它，从而改写 logits。我们的采样器不做重复惩罚，
+            # 所以这里必须显式关掉，否则比的是两个不同的解码规则。
+            repetition_penalty=1.0,
             pad_token_id=0,
         )[0, ids.shape[1]:].tolist()
 
@@ -158,6 +162,7 @@ def test_engine_generate_matches_hf(tiny_model_dir):
             max_new_tokens=16,
             do_sample=False,
             use_cache=True,
+            repetition_penalty=1.0,  # 同上：关掉模型自带的 1.1
             pad_token_id=0,
         )[0, ids.shape[1]:].tolist()
 

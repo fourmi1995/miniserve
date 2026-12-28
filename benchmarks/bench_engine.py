@@ -105,7 +105,10 @@ def make_hf_backend(model_path: str, dtype: str, device: str):
 
     @torch.no_grad()
     def run(prompt_ids: List[List[int]], max_new_tokens: int, _sampling) -> List[RequestResult]:
-        # 不用 generate()：手动 prefill + 逐步 decode，才能分别拿到 TTFT 与 TPOT
+        # 不用 generate()：手动 prefill + 逐步 decode，才能分别拿到 TTFT 与 TPOT。
+        # 这里刻意是「纯 argmax」，不应用 repetition_penalty —— 因为 Qwen 的
+        # generation_config.json 自带 repetition_penalty=1.1，generate() 会自动套上，
+        # 那样基线就变成了「带惩罚的解码」而非「模型本身」。两边都用纯前向才是公平对照。
         from transformers.cache_utils import DynamicCache
 
         out: List[RequestResult] = []

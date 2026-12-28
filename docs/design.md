@@ -154,6 +154,29 @@ attention_mask  = [[1, 1, 1, 1, 1, 1, 0, 1]]
 顺带学到一个真实行为：**HF `generate` 会用 `pad_token_id` 在你传的 prompt 里找 padding**，
 所以线上服务里如果 prompt 含 pad id 而又没传 attention_mask，结果就会被悄悄改掉。
 
+### 踩过的坑：`generation_config.json` 里的 `repetition_penalty` 会污染贪心基线
+
+在真实 Qwen2.5 上做对齐时，fp32 下 logits 与 HF 完全一致（max diff 3e-5），
+但端到端 greedy 只有 3/20 对得上。根因是 Qwen 官方 `generation_config.json` 里写了：
+
+```json
+{ "repetition_penalty": 1.1, "temperature": 0.7, "top_p": 0.8, "top_k": 20 }
+```
+
+`hf.generate(do_sample=False)` 会**继承这份配置**，即使贪心也会先应用 `RepetitionPenaltyLogitsProcessor`。
+而 MiniServe 的 `apply_sampling` 只做 temperature/top-k/top-p，不做重复惩罚 —— 于是比的是两套解码规则。
+显式传 `repetition_penalty=1.0` 之后，0.5B fp32 在 20 条 prompt 上 **20/20 逐 token 一致**。
+
+两个直接教训：
+1. 对齐/基准测试里，HF 基线必须显式声明 `repetition_penalty=1.0`，不能依赖模型自带配置；
+2. 这也说明「greedy ≠ argmax」——只要配置文件里有任何 logits processor，两者就不等价。
+   后续若要支持 `repetition_penalty`，应在 `SamplingParams` 里加参数并在 `apply_sampling` 里实现，
+   不能用 HF 的默认值当作「没有惩罚」。
+
+另外注意：**CPU 上只能验证到 fp32**。bf16 在 CPU 的 matmul 精度极差（实测 1.5B 上 logits 差异可达 1.0，
+greedy 只对 7/20），这是数值噪声而非实现问题；真正的 fp16/bf16 验证必须在 GPU 上做。
+
+
 ### 已知不足（Phase 1 结束时的诚实清单）
 
 - **串行**：一次只处理一个 sequence，`batch_size` 无意义。
