@@ -179,15 +179,22 @@ class Qwen2ForCausalLM:
         self.dtype = self.weights["embed_tokens"].dtype
         self.rotary = RotaryEmbedding(config, self.device)
 
-    def _linear(self, x: torch.Tensor, weight: Optional[torch.Tensor] = None,
-                bias: Optional[torch.Tensor] = None, name: str = "") -> torch.Tensor:
-        """若该层是量化的则走 W4A16 GEMM，否则普通 F.linear。"""
+    def _linear(self, x: torch.Tensor, bias: Optional[torch.Tensor] = None,
+                name: Optional[str] = None) -> torch.Tensor:
+        """按层名取权重并做线性变换。
+
+        若该层在 `self.quantized` 里 → 走 W4A16 GEMM（反量化融进 kernel）；
+        否则从 `self.weights` 里取 fp16 权重走普通 F.linear。
+        量化层**不保留 fp16 权重**，所以权重必须在 name 确定之后才取。
+        """
+        if name is None:
+            raise ValueError("_linear 需要 name（用于查量化层与 fp16 权重）")
         if self.quantized is not None and name in self.quantized:
             from ..quant import w4a16_linear
 
             qw, sc = self.quantized[name]
             return w4a16_linear(x, qw, sc, self.quant_group_size, bias=bias)
-        return F.linear(x, weight, bias)
+        return F.linear(x, self.weights[name], bias)
 
     def _split_qkv(self, qkv: torch.Tensor, bias: Optional[torch.Tensor]):
         head_dim = self.config.head_dim
@@ -226,8 +233,7 @@ class Qwen2ForCausalLM:
         normed = rms_norm(hidden_states, w[layer + "input_layernorm"], cfg.rms_norm_eps)
 
         qkv_bias = w.get(layer + "self_attn.qkv_bias")
-        qkv = self._linear(normed, w[layer + "self_attn.qkv"], qkv_bias,
-                           name=layer + "self_attn.qkv")
+        qkv = self._linear(normed, qkv_bias, name=layer + "self_attn.qkv")
         q, k, v, _, _, _ = self._split_qkv(qkv, qkv_bias)
 
         b, q_len, _ = q.shape
@@ -249,19 +255,16 @@ class Qwen2ForCausalLM:
             q_len=q_len,
         )
         attn = attn.transpose(1, 2).contiguous().reshape(b, q_len, cfg.hidden_size)
-        attn = self._linear(attn, w[layer + "self_attn.o_proj"],
-                            name=layer + "self_attn.o_proj")
+        attn = self._linear(attn, name=layer + "self_attn.o_proj")
 
         hidden_states = residual + attn
 
         residual = hidden_states
         normed = rms_norm(hidden_states, w[layer + "post_attention_layernorm"], cfg.rms_norm_eps)
-        gate_up = self._linear(normed, w[layer + "mlp.gate_up"],
-                               name=layer + "mlp.gate_up")
+        gate_up = self._linear(normed, name=layer + "mlp.gate_up")
         gate, up = gate_up.chunk(2, dim=-1)
         mlp_out = ops.silu_mul(gate, up)
-        mlp_out = self._linear(mlp_out, w[layer + "mlp.down_proj"],
-                               name=layer + "mlp.down_proj")
+        mlp_out = self._linear(mlp_out, name=layer + "mlp.down_proj")
         return residual + mlp_out
 
     # ---- 主前向 ----
@@ -306,7 +309,7 @@ class Qwen2ForCausalLM:
             )
 
         hidden = rms_norm(hidden, w["norm"], cfg.rms_norm_eps)
-        logits = self._linear(hidden, w["lm_head"])
+        logits = self._linear(hidden, name="lm_head")
         return logits
 
     # ---- 变长批（packed）前向：Phase 3 continuous batching 用 ----
@@ -390,8 +393,7 @@ class Qwen2ForCausalLM:
             residual = hidden
             normed = rms_norm(hidden, w[layer + "input_layernorm"], cfg.rms_norm_eps)
             qkv_bias = w.get(layer + "self_attn.qkv_bias")
-            qkv = self._linear(normed, w[layer + "self_attn.qkv"], qkv_bias,
-                           name=layer + "self_attn.qkv")
+            qkv = self._linear(normed, qkv_bias, name=layer + "self_attn.qkv")
             q, k, v, _, _, _ = self._split_qkv(qkv, qkv_bias)
 
             q = q.view(T, n_head, hd)
@@ -430,17 +432,14 @@ class Qwen2ForCausalLM:
                     )                             # [1, h, q_len, d]
                     attn_out[s:e] = out_i[0].transpose(0, 1).contiguous().view(q_len, n_head * hd)
 
-            attn_out = self._linear(attn_out.view(T, n_head * hd), w[layer + "self_attn.o_proj"],
-                                    name=layer + "self_attn.o_proj")
+            attn_out = self._linear(attn_out.view(T, n_head * hd), name=layer + "self_attn.o_proj")
             hidden = residual + attn_out
 
             residual = hidden
             normed = rms_norm(hidden, w[layer + "post_attention_layernorm"], cfg.rms_norm_eps)
-            gate_up = self._linear(normed, w[layer + "mlp.gate_up"],
-                               name=layer + "mlp.gate_up")
+            gate_up = self._linear(normed, name=layer + "mlp.gate_up")
             gate, up = gate_up.chunk(2, dim=-1)
-            mlp_out = self._linear(ops.silu_mul(gate, up), w[layer + "mlp.down_proj"],
-                                   name=layer + "mlp.down_proj")
+            mlp_out = self._linear(ops.silu_mul(gate, up), name=layer + "mlp.down_proj")
             hidden = residual + mlp_out
 
         if use_flash:
@@ -451,4 +450,4 @@ class Qwen2ForCausalLM:
         # 只对每条 sequence 的最后一个位置算 lm_head（省掉 prefill 中间位置的巨型 logits）
         last_hidden = hidden[torch.tensor(last_indices, device=hidden.device)]
         last_hidden = rms_norm(last_hidden, w["norm"], cfg.rms_norm_eps)
-        return self._linear(last_hidden, w["lm_head"])
+        return self._linear(last_hidden, name="lm_head")
