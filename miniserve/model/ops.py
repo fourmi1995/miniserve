@@ -375,7 +375,9 @@ def paged_flash_decode(
         vs = v_scales if is_int8 else v_cache
         if is_int8:
             # scale 布局 [num_blocks, block_size, n_kv_head]，与 KV 的 stride 不同，必须单独传
-            assert k_scales.shape[-2:] == k_cache.shape[1:3], "k_scales 形状应为 [blocks, block_size, n_kv]"
+            assert k_scales.shape[0] == k_cache.shape[0] and k_scales.shape[1] == k_cache.shape[1] \
+                and k_scales.shape[2] == k_cache.shape[2], \
+                "k_scales 形状应为 [num_blocks, block_size, n_kv_head]"
             s_sb, s_ss, s_sh = k_scales.stride(0), k_scales.stride(1), k_scales.stride(2)
         else:
             s_sb = s_ss = s_sh = 0
@@ -430,7 +432,9 @@ def paged_flash_decode(
         if n_rep > 1:
             k_i = k_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, k_i.shape[-2], k_i.shape[-1])
             v_i = v_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, v_i.shape[-2], v_i.shape[-1])
-        scores = torch.matmul(q[i].float(), k_i.float().transpose(1, 2)) * sm_scale
+        # q[i]: [n_head, hd] → 补一个 q_len=1 维，避免 2D@3D 触发广播成 [n_head, n_head, seq]
+        q_i = q[i].float().unsqueeze(1)                       # [n_head, 1, hd]
+        scores = torch.matmul(q_i, k_i.float().transpose(1, 2)) * sm_scale   # [n_head, 1, seq]
         probs = torch.softmax(scores, dim=-1)
-        outs.append(torch.matmul(probs.to(q.dtype), v_i))
+        outs.append(torch.matmul(probs.to(q.dtype), v_i).squeeze(1))          # [n_head, hd]
     return torch.stack(outs, dim=0)
