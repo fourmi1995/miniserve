@@ -1,0 +1,6 @@
+torch>=2.2
+transformers>=4.45
+safetensors>=0.4
+numpy>=1.26
+triton>=3.0; sys_platform == "linux"
+pytest>=8.0

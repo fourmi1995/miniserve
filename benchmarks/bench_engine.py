@@ -1,0 +1,316 @@
+"""统一计分板：所有后端都产出同构的 JSON 指标。
+
+用法：
+  python benchmarks/bench_engine.py --backend hf --model /path/to/Qwen2.5-1.5B-Instruct --batch 4
+  python benchmarks/bench_engine.py --backend miniserve --model ... --batch 1
+
+指标定义（与后续所有引擎一致）：
+- ttft_ms        提交请求到拿到首 token 的耗时（单请求串行时为 prefill 耗时）
+- tpot_ms        首 token 之后，平均每个输出 token 的耗时
+- throughput    总输出 token / 总墙钟时间（含 prefill）
+- p50/p99        单请求端到端延迟的分位数
+- max_mem_mb     torch.cuda.max_memory_allocated 峰值
+- reserved_mb    torch.cuda.memory_reserved 峰值（含缓存池）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+import torch
+
+WORKLOAD_DIR = Path(__file__).resolve().parent
+ROOT_DIR = WORKLOAD_DIR.parent
+sys.path.insert(0, str(WORKLOAD_DIR))
+sys.path.insert(0, str(ROOT_DIR))
+
+from workload import build_prompts  # noqa: E402
+
+
+@dataclass
+class RequestResult:
+    prompt_len: int
+    output_len: int
+    ttft_ms: float
+    tpot_ms: float
+    e2e_ms: float
+
+
+@dataclass
+class BenchResult:
+    backend: str
+    model: str
+    batch_size: int
+    max_new_tokens: int
+    num_prompts: int
+    dtype: str
+    device: str
+    ttft_ms_median: float
+    tpot_ms_median: float
+    e2e_ms_p50: float
+    e2e_ms_p99: float
+    throughput_tok_s: float
+    max_mem_mb: float
+    reserved_mb: float
+    wall_s: float
+
+
+def _percentile(values: List[float], p: float) -> float:
+    if not values:
+        return 0.0
+    values = sorted(values)
+    idx = min(len(values) - 1, max(0, int(round((p / 100) * (len(values) - 1)))))
+    return values[idx]
+
+
+def _sync(device: str) -> None:
+    if device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def _reset_mem(device: str) -> None:
+    if device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+
+def _mem_mb(device: str) -> tuple[float, float]:
+    if device.startswith("cuda") and torch.cuda.is_available():
+        return (
+            torch.cuda.max_memory_allocated() / 1024**2,
+            torch.cuda.memory_reserved() / 1024**2,
+        )
+    return 0.0, 0.0
+
+
+# ---------------------------------------------------------------------------
+# 后端：HF Transformers
+# ---------------------------------------------------------------------------
+def make_hf_backend(model_path: str, dtype: str, device: str):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    torch_dtype = getattr(torch, dtype)
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, torch_dtype=torch_dtype, device_map=None
+    ).to(device).eval()
+    eos = tokenizer.eos_token_id
+
+    @torch.no_grad()
+    def run(prompt_ids: List[List[int]], max_new_tokens: int, _sampling) -> List[RequestResult]:
+        # 不用 generate()：手动 prefill + 逐步 decode，才能分别拿到 TTFT 与 TPOT
+        from transformers.cache_utils import DynamicCache
+
+        out: List[RequestResult] = []
+        for ids in prompt_ids:
+            input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+            cache = DynamicCache()
+
+            _sync(device)
+            t0 = time.perf_counter()
+            logits = model(
+                input_ids=input_ids, past_key_values=cache, use_cache=True
+            ).logits[:, -1, :]
+            next_tok = torch.argmax(logits, dim=-1, keepdim=True)
+            _sync(device)
+            ttft_ms = (time.perf_counter() - t0) * 1000
+
+            out_ids = [int(next_tok.item())]
+            decode_s = 0.0
+            while len(out_ids) < max_new_tokens and not (eos is not None and out_ids[-1] == eos):
+                ts = time.perf_counter()
+                logits = model(
+                    input_ids=next_tok, past_key_values=cache, use_cache=True
+                ).logits[:, -1, :]
+                next_tok = torch.argmax(logits, dim=-1, keepdim=True)
+                _sync(device)
+                decode_s += time.perf_counter() - ts
+                out_ids.append(int(next_tok.item()))
+
+            n_decode = max(0, len(out_ids) - 1)
+            tpot_ms = decode_s * 1000 / n_decode if n_decode > 0 else 0.0
+            e2e_ms = ttft_ms + decode_s * 1000
+            out.append(
+                RequestResult(
+                    prompt_len=len(ids),
+                    output_len=len(out_ids),
+                    ttft_ms=ttft_ms,
+                    tpot_ms=tpot_ms,
+                    e2e_ms=e2e_ms,
+                )
+            )
+        return out
+
+    return run, tokenizer
+
+
+# ---------------------------------------------------------------------------
+# 后端：MiniServe
+# ---------------------------------------------------------------------------
+def make_miniserve_backend(model_path: str, dtype: str, device: str):
+    from miniserve.config import EngineConfig, ModelConfig
+    from miniserve.model.loader import load_weights
+    from miniserve.engine.engine import LLMEngine
+
+    model_cfg = ModelConfig.from_pretrained(model_path)
+    weights = load_weights(model_path, dtype=dtype)
+    cfg = EngineConfig(model=model_cfg, dtype=dtype, device=device)
+    engine = LLMEngine.from_weights(cfg, weights)
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    eos = tokenizer.eos_token_id
+
+    @torch.no_grad()
+    def run(prompt_ids: List[List[int]], max_new_tokens: int, sampling) -> List[RequestResult]:
+        out: List[RequestResult] = []
+        for ids in prompt_ids:
+            _sync(device)
+            t0 = time.perf_counter()
+            res = engine.generate([ids], max_new_tokens=max_new_tokens, sampling=sampling, eos_token_id=eos)[0]
+            _sync(device)
+            e2e_ms = (time.perf_counter() - t0) * 1000
+            out.append(
+                RequestResult(
+                    prompt_len=len(ids),
+                    output_len=len(res.token_ids),
+                    ttft_ms=res.ttft_ms,
+                    tpot_ms=res.tpot_ms,
+                    e2e_ms=e2e_ms,
+                )
+            )
+        return out
+
+    return run, tokenizer
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+def encode_prompts(tokenizer, prompts) -> List[List[int]]:
+    out = []
+    for p in prompts:
+        ids = tokenizer.encode(p.text, add_special_tokens=True)
+        out.append(ids)
+    return out
+
+
+def benchmark(
+    backend: str,
+    model_path: str,
+    batch_size: int = 1,
+    max_new_tokens: int = 32,
+    num_prompts: int = 20,
+    dtype: str = "float16",
+    device: str = "cuda",
+    warmup: int = 2,
+    repeats: int = 3,
+) -> BenchResult:
+    if backend == "hf":
+        run, tokenizer = make_hf_backend(model_path, dtype, device)
+    elif backend == "miniserve":
+        run, tokenizer = make_miniserve_backend(model_path, dtype, device)
+    else:
+        raise ValueError(f"未知 backend: {backend}")
+
+    prompts = build_prompts(n=num_prompts, seed=0)
+    prompt_ids = encode_prompts(tokenizer, prompts)
+
+    from miniserve.sampling import SamplingParams
+
+    sampling = SamplingParams(temperature=0.0)
+
+    def one_pass() -> List[RequestResult]:
+        results: List[RequestResult] = []
+        for i in range(0, len(prompt_ids), batch_size):
+            chunk = prompt_ids[i:i + batch_size]
+            results.extend(run(chunk, max_new_tokens, sampling))
+        return results
+
+    # warmup
+    for _ in range(warmup):
+        one_pass()
+
+    _reset_mem(device)
+    per_repeat_results: List[List[RequestResult]] = []
+    wall_list: List[float] = []
+    for _ in range(repeats):
+        _sync(device)
+        t0 = time.perf_counter()
+        per_repeat_results.append(one_pass())
+        _sync(device)
+        wall_list.append(time.perf_counter() - t0)
+
+    # 取 repeats 中位数那一轮作为代表
+    idx = sorted(range(len(wall_list)), key=lambda i: wall_list[i])[len(wall_list) // 2]
+    results = per_repeat_results[idx]
+    wall = wall_list[idx]
+
+    total_out = sum(r.output_len for r in results)
+    ttft_med = statistics.median(r.ttft_ms for r in results)
+    tpot_med = statistics.median(r.tpot_ms for r in results)
+    e2e = [r.e2e_ms for r in results]
+    mem, reserved = _mem_mb(device)
+
+    return BenchResult(
+        backend=backend,
+        model=model_path,
+        batch_size=batch_size,
+        max_new_tokens=max_new_tokens,
+        num_prompts=num_prompts,
+        dtype=dtype,
+        device=device,
+        ttft_ms_median=round(ttft_med, 3),
+        tpot_ms_median=round(tpot_med, 3),
+        e2e_ms_p50=round(_percentile(e2e, 50), 3),
+        e2e_ms_p99=round(_percentile(e2e, 99), 3),
+        throughput_tok_s=round(total_out / wall, 2) if wall > 0 else 0.0,
+        max_mem_mb=round(mem, 2),
+        reserved_mb=round(reserved, 2),
+        wall_s=round(wall, 3),
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backend", choices=["hf", "miniserve"], required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--batch", type=int, default=1)
+    ap.add_argument("--max-new-tokens", type=int, default=32)
+    ap.add_argument("--num-prompts", type=int, default=20)
+    ap.add_argument("--dtype", default="float16")
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--repeats", type=int, default=3)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+
+    res = benchmark(
+        backend=args.backend,
+        model_path=args.model,
+        batch_size=args.batch,
+        max_new_tokens=args.max_new_tokens,
+        num_prompts=args.num_prompts,
+        dtype=args.dtype,
+        device=args.device,
+        warmup=args.warmup,
+        repeats=args.repeats,
+    )
+    print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
+    out_path = args.out or str(
+        WORKLOAD_DIR / "results" / f"baseline_{args.backend}_b{args.batch}.json"
+    )
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(asdict(res), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

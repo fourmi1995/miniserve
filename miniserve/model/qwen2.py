@@ -1,0 +1,279 @@
+"""Qwen2/Qwen2.5 手写 decoder 前向。
+
+设计要点：
+- 不继承 nn.Module，权重全部来自 `load_weights()` 返回的字典。这样
+  权重布局与融合方式可以完全由我们控制（qkv / gate_up 已融合）。
+- 显式区分 prefill（整段、causal）与 decode（单 token）两条路径：
+  decode 时不重算整段 mask，也不重算 RoPE 表，只按 position 取一行。
+- 数值对齐 HF：RMSNorm 在 fp32 算方差；attention 的 softmax 在 fp32
+  计算后再转回 query dtype，否则 fp16 下 argmax 会偶发不一致。
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from ..config import ModelConfig
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    input_dtype = x.dtype
+    x = x.to(torch.float32)
+    variance = x.pow(2).mean(-1, keepdim=True)
+    x = x * torch.rsqrt(variance + eps)
+    return (weight * x.to(input_dtype))
+
+
+def rotate_half(x: torch.Tensor) -> torch.Tensor:
+    d = x.shape[-1] // 2
+    x1 = x[..., :d]
+    x2 = x[..., d:]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+class RotaryEmbedding:
+    """预计算 RoPE 的 inv_freq；cos/sin 按 position 现取。"""
+
+    def __init__(self, config: ModelConfig, device: torch.device, max_position: Optional[int] = None):
+        head_dim = config.head_dim
+        self.theta = config.rope_theta
+        self.device = device
+        inv_freq = 1.0 / (
+            config.rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim)
+        )
+        self.inv_freq = inv_freq  # [head_dim/2]
+        self.max_position = max_position or config.max_position_embeddings
+        self._cache: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def cos_sin(self, positions: torch.Tensor, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        """positions: [batch, q_len] -> cos/sin [batch, 1, q_len, head_dim]。"""
+        # 与 HF 一致：用 float32 算 freqs 再转 dtype
+        freqs = (self.inv_freq[None, :, None].float() @ positions[:, None, :].float()).transpose(1, 2)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(dtype).unsqueeze(1), emb.sin().to(dtype).unsqueeze(1)
+
+
+def apply_rope(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    q_embed = (q * cos) + (rotate_half(q) * sin)
+    k_embed = (k * cos) + (rotate_half(k) * sin)
+    return q_embed, k_embed
+
+
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """[batch, n_kv_head, seq, head_dim] -> [batch, n_head, seq, head_dim]。"""
+    if n_rep == 1:
+        return x
+    b, h, s, d = x.shape
+    return x[:, :, None, :, :].expand(b, h, n_rep, s, d).reshape(b, h * n_rep, s, d)
+
+
+def attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    scaling: float,
+    n_rep: int,
+    is_causal: bool,
+    mask: Optional[torch.Tensor] = None,
+    q_len: int,
+) -> torch.Tensor:
+    """手写注意力。q: [b, h, q_len, d]；k/v: [b, h_kv, kv_len, d]。"""
+    k = repeat_kv(k, n_rep)
+    v = repeat_kv(v, n_rep)
+    attn_weights = torch.matmul(q, k.transpose(2, 3)) * scaling
+    if mask is not None:
+        attn_weights = attn_weights + mask
+    elif is_causal:
+        # decode 时 q_len=1 不需要 causal mask；prefill 时构造下三角
+        kv_len = k.shape[-2]
+        causal = torch.full((q_len, kv_len), float("-inf"), device=q.device, dtype=attn_weights.dtype)
+        causal = torch.triu(causal, diagonal=kv_len - q_len + 1)
+        attn_weights = attn_weights + causal
+    attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
+    return torch.matmul(attn_weights, v)
+
+
+class KVCacheProtocol:
+    """KV cache 需要实现的最小接口（与 HF DynamicCache.update 语义一致）。"""
+
+    def update(self, key: torch.Tensor, value: torch.Tensor, layer_idx: int):
+        raise NotImplementedError
+
+    def get_seq_length(self) -> int:
+        raise NotImplementedError
+
+
+class SimpleKVCache(KVCacheProtocol):
+    """连续布局的 KV cache：给 Phase 1 用，验证模型正确性。
+
+    形状：[batch, n_kv_head, seq, head_dim]，每次 update 直接 cat。
+    """
+
+    def __init__(self, num_layers: int, batch_size: int, config: ModelConfig,
+                 dtype: torch.dtype, device: torch.device):
+        self.config = config
+        self.dtype = dtype
+        self.device = device
+        self.keys: list[torch.Tensor | None] = [None] * num_layers
+        self.values: list[torch.Tensor | None] = [None] * num_layers
+        self.seq_len = 0
+
+    def update(self, key: torch.Tensor, value: torch.Tensor, layer_idx: int):
+        if self.keys[layer_idx] is None:
+            self.keys[layer_idx] = key
+            self.values[layer_idx] = value
+        else:
+            self.keys[layer_idx] = torch.cat([self.keys[layer_idx], key], dim=-2)
+            self.values[layer_idx] = torch.cat([self.values[layer_idx], value], dim=-2)
+        # 只由最后一层推进 seq_len，避免同一 step 内多次自增
+        if layer_idx == len(self.keys) - 1:
+            self.seq_len = self.keys[layer_idx].shape[-2]
+        return self.keys[layer_idx], self.values[layer_idx]
+
+    def get_seq_length(self) -> int:
+        return self.seq_len
+
+
+class Qwen2ForCausalLM:
+    """手写 Qwen2 因果语言模型。
+
+    与 HF 的对应关系：
+    - `Qwen2DecoderLayer` 的两个 residual 顺序完全一致（先 attn 后 mlp）。
+    - `qkv` 是 q/k/v 沿 dim=0 拼接，切分后得到 q、k、v。
+    - `gate_up` 是 gate/up 沿 dim=0 拼接，切分后 sigmoid(gate)*up 再 down。
+    """
+
+    def __init__(self, config: ModelConfig, weights: Dict[str, torch.Tensor],
+                 device: Optional[torch.device] = None):
+        self.config = config
+        self.device = device or torch.device("cpu")
+        self.weights = {k: v.to(self.device) for k, v in weights.items()}
+        self.dtype = self.weights["embed_tokens"].dtype
+        self.rotary = RotaryEmbedding(config, self.device)
+
+    # ---- 小工具 ----
+    def _linear(self, x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return F.linear(x, weight, bias)
+
+    def _split_qkv(self, qkv: torch.Tensor, bias: Optional[torch.Tensor]):
+        head_dim = self.config.head_dim
+        n_head = self.config.num_attention_heads
+        n_kv = self.config.num_key_value_heads
+        q_size = n_head * head_dim
+        k_size = n_kv * head_dim
+        q = qkv[..., :q_size]
+        k = qkv[..., q_size:q_size + k_size]
+        v = qkv[..., q_size + k_size:]
+        if bias is not None:
+            qb = bias[:q_size]
+            kb = bias[q_size:q_size + k_size]
+            vb = bias[q_size + k_size:]
+        else:
+            qb = kb = vb = None
+        return q, k, v, qb, kb, vb
+
+    # ---- 单层 ----
+    def _layer_forward(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache: Optional[KVCacheProtocol],
+        *,
+        is_causal: bool,
+        mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        cfg = self.config
+        layer = f"layers.{layer_idx}."
+        w = self.weights
+
+        residual = hidden_states
+        normed = rms_norm(hidden_states, w[layer + "input_layernorm"], cfg.rms_norm_eps)
+
+        qkv_bias = w.get(layer + "self_attn.qkv_bias")
+        qkv = self._linear(normed, w[layer + "self_attn.qkv"], qkv_bias)
+        q, k, v, _, _, _ = self._split_qkv(qkv, qkv_bias)
+
+        b, q_len, _ = q.shape
+        q = q.view(b, q_len, cfg.num_attention_heads, cfg.head_dim).transpose(1, 2)
+        k = k.view(b, q_len, cfg.num_key_value_heads, cfg.head_dim).transpose(1, 2)
+        v = v.view(b, q_len, cfg.num_key_value_heads, cfg.head_dim).transpose(1, 2)
+
+        q, k = apply_rope(q, k, cos, sin)
+
+        if cache is not None:
+            k, v = cache.update(k, v, layer_idx)
+
+        attn = attention(
+            q, k, v,
+            scaling=1.0 / math.sqrt(cfg.head_dim),
+            n_rep=cfg.num_key_value_groups,
+            is_causal=is_causal,
+            mask=mask,
+            q_len=q_len,
+        )
+        attn = attn.transpose(1, 2).contiguous().reshape(b, q_len, cfg.hidden_size)
+        attn = self._linear(attn, w[layer + "self_attn.o_proj"])
+
+        hidden_states = residual + attn
+
+        residual = hidden_states
+        normed = rms_norm(hidden_states, w[layer + "post_attention_layernorm"], cfg.rms_norm_eps)
+        gate_up = self._linear(normed, w[layer + "mlp.gate_up"])
+        gate, up = gate_up.chunk(2, dim=-1)
+        mlp_out = F.silu(gate) * up
+        mlp_out = self._linear(mlp_out, w[layer + "mlp.down_proj"])
+        return residual + mlp_out
+
+    # ---- 主前向 ----
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: Optional[torch.Tensor] = None,
+        cache: Optional[KVCacheProtocol] = None,
+        *,
+        is_prefill: bool = True,
+        attention_mask: Optional[torch.Tensor] = None,
+        past_len: int = 0,
+    ) -> torch.Tensor:
+        """返回 logits，形状 [batch, q_len, vocab]。
+
+        参数
+        ----
+        input_ids: [batch, q_len]
+        position_ids: [batch, q_len]；不传时按 past_len 递增
+        cache: 传入后在每层写入 KV
+        is_prefill: prefill 需要 causal 掩码；decode（q_len=1）不需要
+        attention_mask: 额外的 additive mask（例如 padding），shape 需可广播
+        past_len: decode 时已有的 KV 长度（用于生成 position_ids）
+        """
+        cfg = self.config
+        w = self.weights
+        b, q_len = input_ids.shape
+
+        if position_ids is None:
+            position_ids = torch.arange(past_len, past_len + q_len, device=input_ids.device)
+            position_ids = position_ids.unsqueeze(0).expand(b, -1)
+
+        hidden = F.embedding(input_ids, w["embed_tokens"])
+        cos, sin = self.rotary.cos_sin(position_ids, hidden.dtype)
+
+        for i in range(cfg.num_hidden_layers):
+            hidden = self._layer_forward(
+                i, hidden, cos, sin, cache,
+                is_causal=is_prefill,
+                mask=attention_mask,
+            )
+
+        hidden = rms_norm(hidden, w["norm"], cfg.rms_norm_eps)
+        logits = self._linear(hidden, w["lm_head"])
+        return logits
