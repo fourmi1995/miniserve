@@ -15,7 +15,7 @@
 |---|---|---|
 | Phase 0 | 固定 prompt 集 + 统一计分板（TTFT / TPOT / 吞吐 / 显存） | 已完成（GPU 基线已采集） |
 | Phase 1 | 手写 Qwen2 decoder + 最简串行引擎，greedy 逐 token 对齐 HF | 已完成（GPU 验证通过） |
-| Phase 2 | Paged KV Cache（block allocator + 块表） | 规划中 |
+| Phase 2 | Paged KV Cache（block allocator + 块表） | 已完成（GPU 验证 + 显存实验） |
 | Phase 3 | continuous batching / chunked prefill / 抢占 | 规划中 |
 | Phase 4 | Triton kernel：RMSNorm、融合 RoPE/SwiGLU、split-KV flash decoding、CUDA Graph | 规划中 |
 | Phase 5 | W4A16 量化、int8 KV、prefix cache（可选） | 规划中 |
@@ -44,23 +44,49 @@
 | backend | batch | TTFT (ms) | TPOT (ms) | e2e p50 (ms) | e2e p99 (ms) | 吞吐 (tok/s) | peak alloc (MB) | reserved (MB) |
 |---|---|---|---|---|---|---|---|---|
 | hf (sdpa) | 1 | 30.75 | 29.01 | 930.7 | 977.2 | 34.15 | 2974 | 3192 |
-| miniserve | 1 | 29.99 | 27.25 | 878.5 | 916.8 | 36.26 | 3429 | 3594 |
+| miniserve（SimpleKVCache） | 1 | 29.99 | 27.25 | 878.5 | 916.8 | 36.26 | 3429 | 3594 |
+| miniserve（PagedKVCache，512 块池） | 1 | 57.29 | 32.29 | 1064.4 | 1101.2 | 29.99 | 3646 | 3810 |
 
 **怎么读这组数**：
 
-- 两者同量级（MiniServe 略快 ~6%，属噪声级），说明 Phase 1 的「朴素实现」没有明显性能损失，
-  后续所有优化都从这个基线出发。
+- HF 与 Phase 1 同量级（MiniServe 略快 ~6%，属噪声级），说明 Phase 1 的「朴素实现」
+  没有明显性能损失，后续所有优化都从这个基线出发。
 - **TPOT ≈ 27 ms/token**。1.5B fp16 权重 3.3GB，理论下限 = 3.3GB / 912GB/s ≈ 3.6 ms；
   实测 27 ms 是下限的 7.5 倍 —— 差距来自 PyTorch eager 的逐层 kernel launch 开销、
   以及 attention 的 fp32 物化（`[b,h,q,kv]` 中间矩阵）。这正是 Phase 4 Triton kernel
   和 CUDA Graph 要解决的问题，**有明确的优化空间和量化目标**。
-- MiniServe 显存多 455MB：`SimpleKVCache` 用 `torch.cat` 拼接且没有预分配，还有 fp32 的
-  attention 中间量 —— Phase 2 的 Paged KV 会把它压下去。
-- `batch_size` 只对 HF 有效（按 chunk 串行调用）；MiniServe 目前是**纯串行**，
-  `batch_size` 字段记录了但不起作用。
+- MiniServe 显存比 HF 多 455MB：`SimpleKVCache` 用 `torch.cat` 拼接且没有预分配，
+  还有 fp32 的 attention 中间量。
+- `batch_size` 只对 HF 有效（按 chunk 串行调用）；MiniServe 目前是**纯串行**。
 
-> 说明：只采了 batch=1。batch=4/8 的组要在 Phase 3 continuous batching 之后才有意义
-> （当前 MiniServe 不支持真 batch），届时再补齐同表对照。
+**Paged 那一行为什么更慢**（重要，别被数字误导）：
+
+Paged 的 TTFT 57ms 是 Phase 1 的 1.9 倍，TPOT 32ms 也慢 18%。原因是
+`SequenceKVCache.materialize()` 每层每步都要 `keys[layer, blocks]` gather 再
+reshape 拷贝一遍 —— 这是**为了正确性先做的朴素实现**，不是分页本身的开销。
+分页换来的是**显存**（见下一节），速度要等 Phase 4 的 flash-decoding kernel
+直接在 kernel 里按 `block_table` 读（不再 materialize）才拿得回来。
+
+换句话说：Phase 2 的价值在「KV 显存从 0.875 GiB 降到 0.014 GiB」，
+而不是「跑得更快」。这本身也是面试可讲的一点：**一个机制不一定要立刻变快，
+它可能是后面调度/并行的必要前提**。
+
+## KV 显存：连续预分配 vs 分页（Phase 2 验收实验）
+
+脚本 `benchmarks/bench_kv_memory.py`，同样 8 条真实 prompt（seq_len 39~80），
+Qwen2.5-1.5B fp16，block_size=16，max_model_len=4096。
+
+| 方案 | 每条预留 | 总块数 | KV 显存 |
+|---|---|---|---|
+| naive（连续预分配，按 max_len） | 4096 token | 2048 | **0.875 GiB** |
+| paged（按实际长度向上取整到块） | 4~5 块 | 33 | **0.014 GiB** |
+
+**比值 62.1×，省 98.4%**。KV/token = 28 KiB（2×28 层×2 KV 头×128 head_dim×2B），
+一个块 16 token = 448 KiB；空闲 11.36 GiB 可放 26600 块 ≈ 42.6 万 token。
+
+这就是「没有 Paged KV，12GB 卡上根本不可能开多并发」的量化依据：
+按 naive 的 0.875 GiB / 8 请求算，12GB 扣掉 3.3GB 权重后只够 7~8 条；
+按 paged 的 0.014 GiB / 8 请求算，同样的显存可以放到几百条，**瓶颈从显存变成算力**。
 
 ## Non-goals
 

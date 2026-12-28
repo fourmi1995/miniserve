@@ -257,9 +257,143 @@ transformers 5.27.1。`/root/miniserve_env` 隔离 venv，模型在 `/root/model
 
 ---
 
+## Phase 2：Paged KV Cache
+
+### 为什么需要分页
+
+Phase 1 的 `SimpleKVCache` 是 `[batch, n_kv_head, seq, head_dim]` 连续布局，
+每步 `torch.cat` 拼一段。问题有两个层面：
+
+1. **显存**：真实推理服务里每条请求的长度事先不知道。朴素做法是「每条请求按
+   `max_model_len` 预留一整段」—— 4096 token 的 1.5B 模型一条请求就要 112 MiB KV
+   （28 KiB/token）。8 条请求占 0.875 GiB，而实际只用了 0.014 GiB（**62 倍浪费**）。
+   12GB 卡扣掉 3.3GB 权重后，naive 方案只能放 7~8 条并发。
+2. **碎片**：`torch.cat` 每次增长都要重新分配 + 拷贝，O(n²)；而且不同请求释放后
+   留下的空洞无法复用。
+
+分页的解法：**把 KV 切成固定大小的块（block_size=16 token），按需申请**。
+逻辑上连续的 token 可以落在任意物理块，靠一张 `block_table` 映射。
+这就是操作系统虚拟内存的思路搬到 KV cache 上。
+
+### 数据结构
+
+```
+BlockAllocator       全局空闲块池，deque free list，O(1) allocate/free
+   └─ BlockTable     一条 sequence 的「逻辑块 i → 物理块号」列表
+PagedKVCache         唯一的张量池 + allocator
+   └─ SequenceKVCache  每条请求的块表视图（只有 block_table + seq_len）
+```
+
+拆成两层（`PagedKVCache` 池 + `SequenceKVCache` 视图）是为了 Phase 3：
+continuous batching 时多个请求共享同一个池，各自只持有一个轻量的块表。
+
+物理布局：
+
+```
+keys   [num_layers, num_blocks, block_size, n_kv_head, head_dim]
+values [num_layers, num_blocks, block_size, n_kv_head, head_dim]
+```
+
+为什么把 `num_layers` 放在最外层：每层用 `keys[layer_idx, blocks]` 索引时
+`layer_idx` 是标量、`blocks` 是列表，得到 `[nb, block_size, n_kv_head, head_dim]`
+—— 一次高级索引拿完本序列所有块，省掉逐块循环。
+
+### 按需分配
+
+`update()` 里只做：
+
+```python
+need = blocks_for(seq_end, block_size)
+while len(self.block_table) < need:
+    self.block_table.append(pool.allocator.allocate())
+```
+
+写第 17 个 token 时才申请第 2 块；写完 16 个只占 1 块。
+**这就是显存省的来源**（对比：naive 是 4096 token 一次预占 256 块）。
+
+allocator 满时 `allocate()` 抛 `RuntimeError` —— 这是 Phase 3 抢占的触发点
+（现在还没有抢占，会直接冒到这个异常）。
+
+### 接口兼容：`qwen2.py` 一行都不用改
+
+`SequenceKVCache` 实现了 `KVCacheProtocol`（`update` / `get_seq_length`），
+所以 `Qwen2ForCausalLM.forward` 的调用方式完全不变。
+这是 Phase 1 特意抽 `KVCacheProtocol` 抽象换来的 —— 「换 cache 而不改模型」。
+
+### 踩过的坑：reshape 之前多做了一次 permute
+
+第一版 `materialize()` 写成了：
+
+```python
+k = pool.keys[layer_idx, blocks]        # [nb, block_size, n_kv, hd]
+k = k.permute(0, 2, 1, 3).reshape(...)  # ← 错！
+```
+
+`keys[layer_idx, blocks]` 的维度顺序**已经是** `[nb, block_size, n_kv, hd]`，
+块内本来就是连续 token 的顺序，直接 `reshape(nb*block_size, n_kv, hd)` 即可。
+多做一次 permute 会把 `block_size` 和 `n_kv` 交换，导致 logits 差 0.37（prefill）。
+
+测试 `test_materialize_follows_block_table_order` 用**乱序块表**（物理块 5、2 分别存
+逻辑块 0、1）专门守这个 bug：如果 materialize 不是按块表顺序拼接，token 序列就会错位。
+
+### 为什么 Phase 2 反而更慢了
+
+Paged 的 TTFT 57ms（Phase 1 是 30ms），TPOT 32ms（Phase 1 是 27ms）。原因是
+`materialize()` 每层每步都要 `keys[layer, blocks]` gather 再 reshape **拷贝一遍**
+（28 层 × 每步一次拷贝）。这是**为了先保证正确性的朴素实现**，分页本身的成本不是这个。
+
+正确的做法（Phase 4 的 flash-decoding kernel）是**直接在 kernel 里按 `block_table` 读**，
+不 materialize、不拷贝 —— 那才是分页的最终形态。
+
+**结论：Phase 2 的收益是显存（0.875 → 0.014 GiB，62 倍），不是速度。**
+一个机制不一定要立刻变快，它可能是后面调度/并行的必要前提 ——
+没有 Paged KV，Phase 3 的 continuous batching 根本无从谈起（块无法动态分配/回收）。
+
+### 显存账本
+
+`benchmarks/bench_kv_memory.py` 的输出（Qwen2.5-1.5B fp16，8 条真实 prompt，
+seq_len 39~80，block_size=16）：
+
+| 方案 | 每条预留 | 总块数 | KV 显存 |
+|---|---|---|---|
+| naive（按 max_model_len=4096） | 4096 token | 2048 | 0.875 GiB |
+| paged（按实际长度） | 3~5 块 | 33 | 0.014 GiB |
+
+KV/token = 2 × 28 层 × 2 KV 头 × 128 head_dim × 2B = 28 KiB。16 token 一块 = 448 KiB。
+空闲 11.36 GiB 可放 26600 块 ≈ 42.6 万 token。
+
+### 已知不足（Phase 2 结束时）
+
+- **块池是自动估算的**：`num_gpu_blocks=0` 时按 `free_bytes * 0.8 / bytes_per_block` 算，
+  会占掉 8.9GB。实际使用时应该显式指定（benchmark 里用 `--num-gpu-blocks 512`）。
+  Phase 3 会把这个估算改成「先加载权重，再按剩余显存分配」的条件式。
+- **没有引用计数**：块只能被一条 sequence 独占，无法做 prefix cache / beam 共享。
+- **没有 swap / 重算**：块池满了直接抛异常（抢占在 Phase 3）。
+- **materialize 有拷贝**：见上，Phase 4 的 kernel 会消掉。
+- **batch=1**：`SequenceKVCache` 只支持单序列；batch 前向留给 Phase 3。
+
+---
+
 ## 测试矩阵
 
-`tests/test_correctness.py`（`pytest tests/test_correctness.py -q`，CPU、8 秒内）：
+`tests/test_paged_kv.py`（Phase 2，12 个用例）：
+
+| 用例 | 断言 |
+|---|---|
+| `test_blocks_for` | 向上取整的块数公式（0/1/16/17/32） |
+| `test_allocator_basic` | 分配 4 块 → 满 → 抛错 → 归还 → 能再分配 |
+| `test_allocator_free_block_and_util` | `free_block` 与 `utilization` |
+| `test_block_table_bookkeeping` | 块表的 append/pop/clear/capacity |
+| `test_allocator_grows_on_demand` | 16 token 占 1 块，第 17 个才占第 2 块 |
+| `test_materialize_follows_block_table_order` | 乱序块表时仍按逻辑顺序还原（守 permute bug） |
+| `test_free_returns_blocks` | free 后 allocator 归零 |
+| `test_paged_matches_simple_kvcache_logits` | 同一 prompt，paged 与 simple 的 logits 逐位一致（<1e-5） |
+| `test_quantized_block_size_does_not_change_output` | block_size 3/8/16 产出同一份 logits |
+| `test_engine_paged_greedy_matches_hf` | `LLMEngine(paged=True)` 端到端 greedy 与 HF 一致，且跑完块全部归还 |
+| `test_engine_paged_and_simple_agree` | 同一配置 paged 与 simple 输出一致 |
+| `test_naive_preallocation_vs_paged_ratio` | 显存比值 > 3× |
+
+`tests/test_correctness.py`（Phase 0/1，4 个用例）：
 
 | 用例 | 断言 |
 |---|---|
@@ -270,6 +404,5 @@ transformers 5.27.1。`/root/miniserve_env` 隔离 venv，模型在 `/root/model
 
 测试**不下载模型**：fixture 用 `Qwen2Config` 构造一个 2 层 / 4 头 / 2 KV 头 / hidden 64 的
 随机权重模型，`save_pretrained` 到临时目录，再走 `load_weights` 加载。
-这样每次改 `qwen2.py` 之后能秒级回归，不用等 GPU。
-
-真实的 1.5B 对齐验证（20 条 prompt、真实 tokenizer）留在 GPU 机器上做。
+这样每次改 `qwen2.py` / `kv_cache.py` 之后能秒级回归，不用等 GPU。
+`pytest tests/ -q` 在本机（CPU）和 3080Ti 机器上都是 16 passed。

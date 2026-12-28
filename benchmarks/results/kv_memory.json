@@ -1,0 +1,26 @@
+{
+  "model": "/root/models/Qwen2.5-1.5B-Instruct",
+  "dtype": "float16",
+  "block_size": 16,
+  "max_model_len": 4096,
+  "num_requests": 8,
+  "prompt_lens": [22, 36, 45, 14, 23, 48, 7, 24],
+  "seq_lens": [54, 68, 77, 46, 55, 80, 39, 56],
+  "kv_bytes_per_token": 28672,
+  "kv_kib_per_token": 28.0,
+  "naive": {
+    "tokens_reserved": 32768,
+    "blocks": 2048,
+    "kv_bytes": 939524096,
+    "kv_gib": 0.875
+  },
+  "paged": {
+    "tokens_reserved": 528,
+    "blocks": 33,
+    "blocks_per_seq": [4, 5, 5, 3, 4, 5, 3, 4],
+    "kv_bytes": 15138816,
+    "kv_gib": 0.014
+  },
+  "ratio_naive_over_paged": 62.061,
+  "saving_pct": 98.39
+}
