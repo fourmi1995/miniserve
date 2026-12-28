@@ -53,6 +53,8 @@ async def _one_request(client, url: str, model: str, prompt: str, max_tokens: in
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
+        # 让 vLLM 在最后一个 chunk 里带 usage（MiniServe 忽略该字段，自己算）
+        "stream_options": {"include_usage": True},
     }
     async with semaphore:
         t0 = time.perf_counter()
@@ -70,12 +72,15 @@ async def _one_request(client, url: str, model: str, prompt: str, max_tokens: in
                 if data == "[DONE]":
                     break
                 obj = json.loads(data)
-                choice = obj.get("choices", [{}])[0]
+                choices = obj.get("choices") or []
+                if obj.get("usage"):
+                    completion_tokens = int(obj["usage"].get("completion_tokens", 0) or 0)
+                if not choices:
+                    continue
+                choice = choices[0]
                 delta = choice.get("delta", {})
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
-                if obj.get("usage"):
-                    completion_tokens = int(obj["usage"].get("completion_tokens", 0))
                 if delta.get("content"):
                     now = time.perf_counter()
                     if first_t is None:
