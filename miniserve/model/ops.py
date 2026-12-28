@@ -432,9 +432,9 @@ def paged_flash_decode(
         if n_rep > 1:
             k_i = k_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, k_i.shape[-2], k_i.shape[-1])
             v_i = v_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, v_i.shape[-2], v_i.shape[-1])
-        # q[i]: [n_head, hd] → 补一个 q_len=1 维，避免 2D@3D 触发广播成 [n_head, n_head, seq]
+        # 与 kernel 语义对齐：分数、softmax、累加全在 fp32（kernel 内也是 fp32）
         q_i = q[i].float().unsqueeze(1)                       # [n_head, 1, hd]
         scores = torch.matmul(q_i, k_i.float().transpose(1, 2)) * sm_scale   # [n_head, 1, seq]
         probs = torch.softmax(scores, dim=-1)
-        outs.append(torch.matmul(probs.to(q.dtype), v_i).squeeze(1))          # [n_head, hd]
+        outs.append(torch.matmul(probs, v_i.float()).squeeze(1).to(q.dtype))  # [n_head, hd]
     return torch.stack(outs, dim=0)
