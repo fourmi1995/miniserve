@@ -53,9 +53,20 @@ class LLMEngine:
         self._next_seq_id = 0
 
     @classmethod
-    def from_weights(cls, config: EngineConfig, weights: dict) -> "LLMEngine":
-        model = Qwen2ForCausalLM(config.model, weights, device=torch.device(config.device))
+    def from_weights(cls, config: EngineConfig, weights: dict,
+                     quantized: Optional[dict] = None,
+                     quant_group_size: int = 128) -> "LLMEngine":
+        model = Qwen2ForCausalLM(config.model, weights, device=torch.device(config.device),
+                                 quantized=quantized, quant_group_size=quant_group_size)
         return cls(config, model)
+
+    @classmethod
+    def from_pretrained_dir(cls, config: EngineConfig, model_dir: str) -> "LLMEngine":
+        """从目录加载：自动识别 fp16 或 W4A16 量化目录。"""
+        from ..model.quant_loader import load_model_dir
+
+        weights, quantized, group_size = load_model_dir(model_dir)
+        return cls.from_weights(config, weights, quantized=quantized, quant_group_size=group_size)
 
     def _estimate_num_blocks(self) -> int:
         if self.device.type == "cuda":
