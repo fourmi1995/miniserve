@@ -19,7 +19,7 @@
 | Phase 3 | continuous batching / chunked prefill / 抢占 | 已完成（GPU 验证 + 吞吐对照） |
 | Phase 4 | Triton kernel：RMSNorm、融合 RoPE/SwiGLU、split-KV flash decoding | 已完成（GPU 验证 + 消融） |
 | Phase 5 | W4A16 权重量化（+ int8 KV 规划中） | 已完成（GPU 验证 + 精度评估） |
-| Phase 6 | FastAPI SSE 服务、三方对照（MiniServe / HF / vLLM）、README 与实测数据 | 规划中 |
+| Phase 6 | FastAPI SSE 服务、HTTP 并发曲线、三方对照（MiniServe / HF / vLLM） | 进行中（服务与压测已完成，vLLM 对照待跑） |
 
 **已验证**（RTX 3080Ti，Qwen2.5-1.5B-Instruct，fp16）：
 
@@ -157,6 +157,48 @@ Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索�
 → **下一步如果要把量化故事讲完**：换 GPTQ 式校准（Hessian / 逐层重建），或改成
 per-group 非对称（带 zero-point），这两条都在 `docs/plan.md` 的可选项里。
 
+## Serving 层与 HTTP 并发曲线（Phase 6）
+
+`miniserve/server/`：FastAPI + SSE 的 OpenAI 兼容子集（`/v1/chat/completions` 的
+`stream=true/false`、`/health`、`/v1/models`）。关键设计：
+
+- 引擎**独占一个后台线程**（`EngineRunner`）：`step()` 是同步阻塞的，不能跑在 asyncio
+  事件循环里；同时引擎不能并发调用（调度器/块分配器/块池都是单线程状态），所以并发请求
+  不是加锁排队，而是全部进同一个 pending 队列，由引擎线程每个 step 重新组批。
+- 每条请求一个 `asyncio.Queue`，引擎每 step 把新增 output token 用
+  `call_soon_threadsafe` 推给对应 HTTP handler；客户端断开时把 sequence 标 `abort`、
+  归还块。
+- 流式与非流式共用同一条生成路径，输出文本一致（`tests/test_server.py` 守着）。
+
+```bash
+python -m miniserve.server.api --model <模型目录> --port 8000 --num-gpu-blocks 512
+python benchmarks/bench_http.py --url http://127.0.0.1:8000 --concurrency 1,4,8,16,32 \
+    --num-requests 32 --max-tokens 32
+```
+
+实测（RTX 3080Ti，1.5B fp16，32 条聊天请求，max_tokens=32，流式 SSE，warmup=1，取 2 轮中较快一轮）：
+
+| 并发 | TTFT p50 (ms) | TTFT p99 (ms) | TPOT p50 (ms) | e2e p50 (ms) | 吞吐 (tok/s) |
+|---|---|---|---|---|---|
+| 1 | 107.8 | 149.2 | 35.5 | 1219.9 | 26.1 |
+| 4 | 398.7 | 438.3 | 39.0 | 1599.5 | 79.5 |
+| 8 | 742.5 | 821.2 | 40.5 | 2039.7 | 125.5 |
+| 16 | 1405.4 | 1457.2 | 43.5 | 2732.2 | 185.5 |
+| 32 | 2765.9 | 2771.9 | 45.8 | 4198.0 | 243.3 |
+
+**怎么读**：
+
+- 吞吐 26 → 243 tok/s（9.3×），且到 32 并发仍未饱和（TPOT 只从 35.5 涨到 45.8ms）。
+- **TTFT 随并发近似线性增长**（108 → 2766ms）：这是排队时间 —— 32 条同时 submit，
+  引擎每 step 的 token budget 是 2048，prompt 平均 ~60 token，一次能把 32 条都收进来，
+  但 prefill 的 attention 是「按序列 for 循环」，32 条 × 28 层 × 2 次（qk^T 与 attn·v）
+  的 torch matmul 循环把第一步拖到 2.7 秒。这是当前最明显的瓶颈，
+  下一步要么把 prefill attention 写成真正的 varlen Triton kernel，要么调整调度（先收一部分）。
+- **rps 视角**：并发 32 时 32 条 32 token 的请求 4.2s 内跑完（~7.6 请求/秒），
+  并发 1 时 ~0.8 请求/秒。
+- 与 `bench_engine.py` 的 miniserve-cb 数字不可直接横比：HTTP 走的是 chat template
+  （prompt 更长，平均 60+ token vs benchmark 的 20~80）、且有 SSE/HTTP 与 tokenizer 开销。
+
 ## Non-goals
 
 - 不做训练、分布式、多卡通信、MoE。
@@ -185,9 +227,12 @@ miniserve/
 │   │   ├── scheduler.py       # token budget / chunked prefill / 抢占
 │   │   ├── outputs.py         # GenerationOutput / StepResult
 │   │   └── engine.py          # Phase 3 continuous batching LLMEngine
-│   └── quant/
-│       ├── w4a16.py           # 量化打包/解包/反量化
-│       └── kernel.py          # Triton 反量化 GEMM（w4a16_linear）
+│   ├── quant/
+│   │   ├── w4a16.py           # 量化打包/解包/反量化
+│   │   └── kernel.py          # Triton 反量化 GEMM（w4a16_linear）
+│   └── server/                # Phase 6 FastAPI + SSE
+│       ├── runner.py          # 引擎独占线程 + 请求队列
+│       └── api.py             # /v1/chat/completions（SSE）、/health、/v1/models
 ├── scripts/
 │   └── quantize_w4a16.py      # 离线量化脚本：生成 w4a16.safetensors + meta
 ├── benchmarks/
@@ -195,19 +240,21 @@ miniserve/
 │   ├── bench_engine.py        # 统一计分板：hf / miniserve / miniserve-cb
 │   ├── bench_kv_memory.py     # naive vs paged 的 KV 显存实测
 │   ├── bench_ablation.py      # Triton 总开关消融
-│   └── bench_quant.py         # fp16 vs w4a16（ppl / 一致率 / 显存 / 吞吐，需分进程）
+│   ├── bench_quant.py         # fp16 vs w4a16（ppl / 一致率 / 显存 / 吞吐，需分进程）
+│   └── bench_http.py          # HTTP 并发曲线（httpx + SSE）
 ├── tests/
 │   ├── test_correctness.py    # 与 HF 的逐 logits / 逐 token 对齐
 │   ├── test_paged_kv.py       # 分页 KV cache（12 用例）
 │   ├── test_continuous_batching.py  # 调度 / 抢占 / 混批（14 用例）
 │   ├── test_ops.py            # Triton 算子数值对齐（6 用例，需 GPU）
-│   └── test_quant.py          # 量化打包 / 精度 / Triton GEMM（6 用例）
+│   ├── test_quant.py          # 量化打包 / 精度 / Triton GEMM（6 用例）
+│   └── test_server.py         # FastAPI / SSE / 并发批处理（4 用例）
 └── docs/
     ├── plan.md                # 完整项目计划
     └── design.md              # 各阶段设计取舍、踩坑与已知不足
 ```
 
-Phase 6 会新增 `miniserve/server/`（FastAPI + SSE）与 `benchmarks/bench_http.py`。
+Phase 6 剩余：三方对比（MiniServe / HF / vLLM）与 `docs/benchmark.md` 定稿。
 
 ## Quick start
 
@@ -239,8 +286,12 @@ python benchmarks/bench_quant.py --tag w4a16 --quant-dir <w4a16 输出目录> \
     --out benchmarks/results/quant_w4a16.json
 python benchmarks/bench_quant.py --compare
 
-# 5) 全部测试（GPU 上 42 passed；纯 CPU 上 35 passed / 7 skipped）
+# 5) 全部测试（GPU 上 46 passed；纯 CPU 上 39 passed / 7 skipped）
 pytest tests/ -q
+
+# 6) 起服务 + HTTP 并发曲线
+python -m miniserve.server.api --model <模型路径> --port 8000 --num-gpu-blocks 512
+python benchmarks/bench_http.py --url http://127.0.0.1:8000 --concurrency 1,4,8,16,32
 ```
 
 ## 指标定义

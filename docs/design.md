@@ -580,6 +580,82 @@ Triton `tl.dot` 要 fp16，所以 kernel 内：解包 int4 → 乘 scale（fp32�
 
 ---
 
+## Phase 6：Serving 层（FastAPI + SSE）与 HTTP 并发曲线
+
+### 结构：引擎线程 + 每请求异步队列
+
+```
+uvicorn (asyncio)        EngineRunner 线程
+  POST /v1/chat/completions
+   ├ tokenizer 套 chat template → prompt_ids
+   ├ runner.submit() ──▶ pending deque ──▶ add_request()
+   └ await handle.queue ◀── call_soon_threadsafe ◀── 每 step 新增 token / finish
+        │
+        └ stream=true → SSE；false → 收集完一次性 JSON
+```
+
+**为什么是「独立线程 + 队列」而不是在事件循环里直接 `engine.step()`**：
+
+1. `LLMEngine.step()` 是同步阻塞的（调度 + CUDA 前向 + 采样），放进 asyncio 会卡住
+   所有连接；放进 `run_in_executor` 也不行 —— 引擎不能并发调用（调度器、块分配器、
+   KV 块池都是单线程状态）。
+2. 多个请求不是加锁串行，而是全部进 pending 队列，由引擎线程每个 step 重新组批 ——
+   这正是 continuous batching 的语义。
+3. 每个请求有自己的 `asyncio.Queue`，引擎线程用 `loop.call_soon_threadsafe` 推事件，
+   不跨线程碰 asyncio 对象。
+
+**流式 detokenize**：BPE 可能把 UTF-8 多字节字符切成多个 token，单 token `decode`
+会出乱码。做法是保留累计 ids，每次 `decode(ids)` 后只发与已发送文本的最长公共前缀
+之后的 delta（`_IncrementalDecoder`）。测试用了一个 encode/decode 单调的假 tokenizer，
+断言「流式拼接 == 非流式文本」。
+
+**客户端断开**：SSE 生成器收到 `CancelledError` 时设 `handle.cancelled = True`，引擎线程
+下一轮把该 sequence 标 `abort`、归还块（waiting 里直接摘掉；running 里 `mark_finished`
+后由 `step()` 的完成逻辑统一回收）。
+
+### HTTP 并发曲线（32 条聊天请求，max_tokens=32，流式 SSE，warmup=1，repeats=2 取较快）
+
+| 并发 | TTFT p50 | TTFT p99 | TPOT p50 | e2e p50 | 吞吐 |
+|---|---|---|---|---|---|
+| 1 | 107.8 ms | 149.2 ms | 35.5 ms | 1219.9 ms | 26.1 tok/s |
+| 4 | 398.7 ms | 438.3 ms | 39.0 ms | 1599.5 ms | 79.5 tok/s |
+| 8 | 742.5 ms | 821.2 ms | 40.5 ms | 2039.7 ms | 125.5 tok/s |
+| 16 | 1405.4 ms | 1457.2 ms | 43.5 ms | 2732.2 ms | 185.5 tok/s |
+| 32 | 2765.9 ms | 2771.9 ms | 45.8 ms | 4198.0 ms | 243.3 tok/s |
+
+**归因**：
+
+- 吞吐 26 → 243 tok/s（9.3×），TPOT 只从 35.5 涨到 45.8ms，说明 decode 侧基本被摊平，
+  **32 并发远未到饱和点**。
+- **TTFT 是当前最大的问题**：几乎线性增长（108 → 2766ms）。原因：32 条同时 submit 时
+  scheduler 在一个 step 里全收进来（prompt 平均 ~60 token，远小于 token budget 2048），
+  而 prefill 的 attention 还是「按序列 for 循环」逐条做 torch matmul（32 条 × 28 层 ×
+  2 次），第一步就要 2.7 秒。要么把 prefill attention 写成真正的 varlen Triton kernel，
+  要么限制每 step 收的 prefill token 数（让 TTFT 与吞吐做权衡）。
+- **TPOT p99 在 32 并发跳到 128ms**：长尾来自 chunked prefill 与 decode 混在同一 step，
+  某几步 prefill 占用了大量预算，decode 被挤到后面。
+- SSE/HTTP 额外开销：并发 1 时 TTFT 107.8ms（engine 内部 prefill 只要 ~67ms），
+  ~40ms 是 HTTP 往返 + chat template 编码 + 首次 SSE 写出。
+
+### 踩过的坑（Phase 6）
+
+- `bench_http.py` 的异步函数里引用 `httpx` 但只在 `main()` 里 import → 顶部 import。
+- `--url` 传 `http://127.0.0.1:8000` 时要自动拼 `/v1/chat/completions`，否则 404。
+- `python -m miniserve.server.api` 时 `server/__init__.py` 顶层 import `.api` 会触发
+  runpy 的「module found in sys.modules after import of package」警告 → `__getattr__` 延迟导入。
+- 远端 venv 装了 `httpx`（压测用）；`fastapi/uvicorn/starlette/pydantic` 本来就有。
+
+### 已知不足（Phase 6 结束时）
+
+- **prefill attention 是 per-sequence 的 torch 循环**，没有 varlen kernel → TTFT 随并发线性涨。
+- **无 prefix cache**：相同 system prompt 每条请求都重算。
+- **无 CUDA Graph**：每步 Python 侧构建 cu_seqlens/block_table 的开销仍在。
+- **OpenAI 面只做了最小子集**：没有 `/v1/completions`、tools、logprobs、stop 序列。
+- **没有背压**：pending 队列无上限（靠 `max_num_sequences` 在调度器里限流）。
+- **vLLM 对照尚未完成**（vllm 需要 torch 2.14，正在单独 venv 安装）。
+
+---
+
 ## 测试矩阵
 
 `tests/test_paged_kv.py`（Phase 2，12 个用例）：
@@ -611,4 +687,18 @@ Triton `tl.dot` 要 fp16，所以 kernel 内：解包 int4 → 乘 scale（fp32�
 测试**不下载模型**：fixture 用 `Qwen2Config` 构造一个 2 层 / 4 头 / 2 KV 头 / hidden 64 的
 随机权重模型，`save_pretrained` 到临时目录，再走 `load_weights` 加载。
 这样每次改 `qwen2.py` / `kv_cache.py` 之后能秒级回归，不用等 GPU。
-`pytest tests/ -q` 在本机（CPU）和 3080Ti 机器上都是 16 passed。
+
+`tests/test_continuous_batching.py`（Phase 3，14 个用例）：Sequence 状态机、Scheduler 的
+token budget / chunked prefill / 抢占、`forward_packed` 与逐条串行 logits 一致、并发 greedy
+与 HF 一致、抢占后仍一致、吞吐对照。
+
+`tests/test_ops.py`（Phase 4，6 个用例，需 CUDA + Triton，否则 skip）：`rms_norm`（含 residual）、
+`silu_mul`、`apply_rope`、`paged_flash_decode`（含 int8-KV 版）逐个与 torch 回退比数值。
+
+`tests/test_quant.py`（Phase 5，6 个用例）：打包/解包往返、符号扩展、torch 回退误差
+（cosine > 0.99 且 L2rel < 0.15）、3D 输入、group_size 保真度单调、Triton vs torch（需 CUDA）。
+
+`tests/test_server.py`（Phase 6，4 个用例）：`/health`、`/v1/models`、非流式 JSON、SSE 与非流式
+文本一致、4 并发请求真的被批处理（step 数 ≤ 12 而不是串行的 24）。
+
+**当前结果**：GPU（3080Ti）上 **46 passed**；纯 CPU 上 **39 passed / 7 skipped**。
