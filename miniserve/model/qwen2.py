@@ -84,10 +84,16 @@ def attention(
     mask: Optional[torch.Tensor] = None,
     q_len: int,
 ) -> torch.Tensor:
-    """手写注意力。q: [b, h, q_len, d]；k/v: [b, h_kv, kv_len, d]。"""
+    """手写注意力。q: [b, h, q_len, d]；k/v: [b, h_kv, kv_len, d]。
+
+    数值注意：qk^T 与 softmax 都必须在 fp32 里算。Qwen2.5-1.5B 实测 fp16 下
+    layer 0 的 q/k absmax 分别约 104 / 319，qk^T 的原始分数可达 2e4，
+    而 fp16 上限是 65504 —— 直接 fp16 matmul 会溢出成 inf，softmax 之后整段 NaN。
+    HF 的 eager attention 在 fp16 下同样 NaN，只有 sdpa（cuBLAS 内部 fp32 累积）例外。
+    """
     k = repeat_kv(k, n_rep)
     v = repeat_kv(v, n_rep)
-    attn_weights = torch.matmul(q, k.transpose(2, 3)) * scaling
+    attn_weights = torch.matmul(q.float(), k.float().transpose(2, 3)) * scaling
     if mask is not None:
         attn_weights = attn_weights + mask
     elif is_causal:
