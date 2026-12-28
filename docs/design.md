@@ -177,6 +177,58 @@ attention_mask  = [[1, 1, 1, 1, 1, 1, 0, 1]]
 greedy 只对 7/20），这是数值噪声而非实现问题；真正的 fp16/bf16 验证必须在 GPU 上做。
 
 
+### 踩过的坑：fp16 下 qk^T 溢出 → layer 0 整段 NaN
+
+第一次在 RTX 3080Ti 上跑 Qwen2.5-1.5B fp16 时，输出是 `[0, 0, 0, 0, ...]`，logits 里全是 NaN。
+逐层插桩定位到 **layer 0 的 attention**：
+
+```
+q (pre-rope) absmax = 103.88
+k absmax = 319.25
+raw scores (fp16 matmul) absmax = inf, inf count = 198
+fp32 scores absmax = 20460.7, inf = 0
+```
+
+qk^T 的原始分数能到 2 万量级，而 fp16 上限（65504）在乘以 `1/sqrt(d)` 之前就已被撑爆：
+`torch.matmul(q, k^T) * scaling` 先 fp16 相乘溢出成 `inf`，再乘缩放还是 `inf`，softmax 出来整段 NaN。
+
+**关键对照**：HF 自己的 `attn_implementation="eager"` 在 fp16 下**同样 NaN**，
+只有 `sdpa` 正常（cuBLAS 的 fp16 GEMM 内部用 fp32 累积）。所以这不是「我们的实现写错了」，
+而是「手写 matmul 没有沿用 cuBLAS 的 fp32 累积行为」。
+
+修法：`torch.matmul(q.float(), k.float().transpose(2, 3)) * scaling`，softmax 本来就在 fp32，
+权重乘 V 时 `attn_weights.to(q.dtype)` 已经转回 fp16。修复后 GPU 上 1.5B fp16 与 HF
+top-5 完全一致（logits max diff 0.021，属 fp16 正常精度级别）。
+
+**教训**：手写 attention 不能只看「数学上等价」，还要看「累加精度是否等价」；
+fp16 有 inf 风险的地方（scale 前的 qk^T、softmax、残差累加）都应升 fp32。
+这也是后面 Phase 4 写 Triton flash-decoding kernel 时必须在 kernel 内做 fp32 累加的原因。
+
+### 踩过的坑：fp16 下 top1/top2 完全并列，greedy 会有 3/20 的 tie-breaking 差异
+
+修完 NaN 后，1.5B fp16 的 20 条 prompt greedy 对齐是 **17/20**。查 3 个 mismatch 的分歧点，
+发现它们全都是「并列」：
+
+```
+idx 7  step 6: ours top3=[37068, 29330, 278] vals=[22.125, 22.125, 18.781] gap=0.0
+               hf   top3=[37068, 29330, 278] vals=[22.141, 22.141, 18.766] gap=0.0
+idx 14 step 8: gap=0.0156
+idx 19 step 13: gap=0.0
+```
+
+并且 `hf argmax == ref[step]` 是 False —— **HF 自己在同一前缀下的 prefill 前向和 generate 的 argmax 也不一致**。
+原因：fp16 精度下两个候选 logit 恰好相等，argmax 取谁取决于实现细节（cuBLAS 的 kernel/归约顺序），
+属于不可复现的 tie-breaking，不是逻辑错误。
+
+统计 20 条 × 16 步 = 320 个位置，`gap == 0` 的有 4 个，`gap ≤ 0.0156` 的有 7 个（中位数 1.5938）。
+即 **fp16 下大约 1% 的解码位置落在 tie 区**，这些位置上 20/20 的对齐要求不现实。
+
+**判据改为**：
+- **fp32 下 20/20 逐 token 完全一致**（已在 GPU 上验证，0.5B fp32 实测 20/20）→ 证明实现正确；
+- **fp16 下 17/20，且 3 个差异全部落在 top1-top2 gap ≤ 0.0156 的并列位置** → 证明差异来自精度而非逻辑。
+
+这个判据应该写进后续所有对齐测试的验收标准，否则每换一次卡/换一个 cuBLAS 版本都可能「掉分」。
+
 ### 已知不足（Phase 1 结束时的诚实清单）
 
 - **串行**：一次只处理一个 sequence，`batch_size` 无意义。
@@ -186,8 +238,22 @@ greedy 只对 7/20），这是数值噪声而非实现问题；真正的 fp16/bf
 - **attention 是朴素实现**：没有 flash attention、没有 split-KV，长 context 下显存和时间都不行。
 - **权重没做量化**：fp16 加载，1.5B ≈ 3.1GB。
 - **没有服务层**：只有 Python API，没有 HTTP。
-- **GPU 上未验证**：本机（macOS，无 CUDA）只跑了 CPU 小模型的对齐测试；
-  真实 Qwen2.5-1.5B 在 3080Ti 上的正确性与性能待跑。
+
+### GPU 上已验证（RTX 3080Ti，2026-12-28）
+
+环境：RTX 3080Ti 12GB（sm_86）、驱动 595.80、CUDA 13.2、torch 2.13.0+cu132、triton 3.7.1、
+transformers 5.27.1。`/root/miniserve_env` 隔离 venv，模型在 `/root/models/`。
+
+| 验证项 | 结果 |
+|---|---|
+| GPU 设备 / Triton 最小 kernel | 通过（Triton 编译链 OK） |
+| Qwen2.5-1.5B fp16 权重上 GPU | 3.31 GiB，peak allocated 3.32 GiB / reserved 3.47 GiB |
+| 1.5B fp16 prefill logits vs HF | top-5 完全一致，max diff 0.021 |
+| **1.5B fp16 20 条 prompt greedy** | **17/20**，3 个差异全部是 top1-top2 gap ≈ 0 的并列位置 |
+| **0.5B fp32 20 条 prompt greedy** | **20/20** 逐 token 完全一致 |
+| 0.5B fp32 prefill logits vs HF | max diff 3e-5 |
+
+**结论：手写 decoder 数值正确。** fp16 下的 17/20 是 tie-breaking，不是 bug（见上文两节）
 
 ---
 
