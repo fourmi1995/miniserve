@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import httpx
+
 WORKLOAD_DIR = Path(__file__).resolve().parent
 ROOT_DIR = WORKLOAD_DIR.parent
 sys.path.insert(0, str(WORKLOAD_DIR))
@@ -131,8 +133,6 @@ async def _run_level(url: str, model: str, prompts: List[str], max_tokens: int,
 
 
 def httpx_limits(concurrency: int):
-    import httpx
-
     return httpx.Limits(
         max_connections=concurrency + 4,
         max_keepalive_connections=concurrency + 4,
@@ -174,8 +174,6 @@ async def main_async(args) -> Dict:
 
 
 def main() -> None:
-    import httpx  # noqa: F401  （保证 import 失败时给出清晰错误）
-
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="miniserve")
