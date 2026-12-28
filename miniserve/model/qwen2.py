@@ -287,3 +287,80 @@ class Qwen2ForCausalLM:
         hidden = rms_norm(hidden, w["norm"], cfg.rms_norm_eps)
         logits = self._linear(hidden, w["lm_head"])
         return logits
+
+    # ---- 变长批（packed）前向：Phase 3 continuous batching 用 ----
+    @torch.no_grad()
+    def forward_packed(
+        self,
+        input_ids: torch.Tensor,          # [T] 所有 sequence 的 token 拼成一维
+        positions: torch.Tensor,          # [T] 每个 token 的绝对位置
+        cu_seqlens: list[int],            # 长度 N+1，第 i 个 sequence 的区间 [cu[i], cu[i+1])
+        caches: list[KVCacheProtocol],    # 每个 sequence 自己的 KV cache
+        last_indices: list[int],          # 每个 sequence 最后一个 token 在 T 维的索引
+    ) -> torch.Tensor:
+        """一次前向处理同一 step 里的多条 sequence（变长）。返回 [N, vocab] 的 logits。
+
+        实现方式：**packed**。所有 token 拼成一个 1D 序列 `[T]`，线性层 / RMSNorm / RoPE
+        一次算完（这才是 batching 的收益所在）；attention 因为每条 sequence 的 KV 长度
+        不同，按 sequence 循环单独算（各自用块表 gather 自己的 KV）。
+
+        和逐条串行相比省掉的是：N 次 GEMM → 1 次 GEMM（T 个 token 拼一起），
+        kernel launch 次数也按 N 倍减少。attention 的循环留给 Phase 4 的
+        flash-decoding kernel 去消掉。
+        """
+        cfg = self.config
+        w = self.weights
+        T = input_ids.shape[0]
+        hidden = F.embedding(input_ids, w["embed_tokens"])            # [T, hidden]
+        cos, sin = self.rotary.cos_sin(positions.unsqueeze(0), hidden.dtype)
+        # cos/sin: [1, 1, T, head_dim] -> 取 [T, 1, head_dim]，与 q 的 [T, n_head, hd] 广播
+        cos = cos[0, 0].unsqueeze(1)
+        sin = sin[0, 0].unsqueeze(1)
+
+        for layer_idx in range(cfg.num_hidden_layers):
+            layer = f"layers.{layer_idx}."
+            residual = hidden
+            normed = rms_norm(hidden, w[layer + "input_layernorm"], cfg.rms_norm_eps)
+            qkv_bias = w.get(layer + "self_attn.qkv_bias")
+            qkv = self._linear(normed, w[layer + "self_attn.qkv"], qkv_bias)
+            q, k, v, _, _, _ = self._split_qkv(qkv, qkv_bias)
+
+            n_head = cfg.num_attention_heads
+            n_kv = cfg.num_key_value_heads
+            hd = cfg.head_dim
+            q = q.view(T, n_head, hd)
+            k = k.view(T, n_kv, hd)
+            v = v.view(T, n_kv, hd)
+            q, k = apply_rope(q, k, cos, sin)
+
+            attn_out = torch.empty_like(q).view(T, n_head * hd)
+            for i in range(len(cu_seqlens) - 1):
+                s, e = cu_seqlens[i], cu_seqlens[i + 1]
+                q_i = q[s:e].transpose(0, 1).unsqueeze(0)      # [1, h, q_len, d]
+                k_i = k[s:e].transpose(0, 1).unsqueeze(0)
+                v_i = v[s:e].transpose(0, 1).unsqueeze(0)
+                k_i, v_i = caches[i].update(k_i, v_i, layer_idx)   # 写入并返回全量 KV
+                q_len = e - s
+                out_i = attention(
+                    q_i, k_i, v_i,
+                    scaling=1.0 / math.sqrt(hd),
+                    n_rep=cfg.num_key_value_groups,
+                    is_causal=True,          # q_len==1 时该 mask 退化为空操作
+                    q_len=q_len,
+                )                             # [1, h, q_len, d]
+                attn_out[s:e] = out_i[0].transpose(0, 1).contiguous().view(q_len, n_head * hd)
+
+            attn_out = self._linear(attn_out.view(T, n_head * hd), w[layer + "self_attn.o_proj"])
+            hidden = residual + attn_out
+
+            residual = hidden
+            normed = rms_norm(hidden, w[layer + "post_attention_layernorm"], cfg.rms_norm_eps)
+            gate_up = self._linear(normed, w[layer + "mlp.gate_up"])
+            gate, up = gate_up.chunk(2, dim=-1)
+            mlp_out = self._linear(F.silu(gate) * up, w[layer + "mlp.down_proj"])
+            hidden = residual + mlp_out
+
+        # 只对每条 sequence 的最后一个位置算 lm_head（省掉 prefill 中间位置的巨型 logits）
+        last_hidden = hidden[torch.tensor(last_indices, device=hidden.device)]
+        last_hidden = rms_norm(last_hidden, w["norm"], cfg.rms_norm_eps)
+        return self._linear(last_hidden, w["lm_head"])

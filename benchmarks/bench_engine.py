@@ -163,7 +163,7 @@ def make_miniserve_backend(model_path: str, dtype: str, device: str,
                            block_size: int = 16):
     from miniserve.config import EngineConfig, ModelConfig
     from miniserve.model.loader import load_weights
-    from miniserve.engine.engine import LLMEngine
+    from miniserve.engine.serial import LLMEngine
 
     model_cfg = ModelConfig.from_pretrained(model_path)
     weights = load_weights(model_path, dtype=dtype)
@@ -202,6 +202,62 @@ def make_miniserve_backend(model_path: str, dtype: str, device: str,
 
 
 # ---------------------------------------------------------------------------
+# 后端：MiniServe continuous batching（Phase 3）
+# ---------------------------------------------------------------------------
+def make_miniserve_cb_backend(model_path: str, dtype: str, device: str,
+                              num_gpu_blocks: int = 0, block_size: int = 16,
+                              max_num_batched_tokens: int = 2048,
+                              max_num_sequences: int = 32,
+                              prefill_chunk_size: int = 512,
+                              enable_chunked_prefill: bool = True):
+    from miniserve.config import EngineConfig, ModelConfig, SchedulerConfig
+    from miniserve.model.loader import load_weights
+    from miniserve.engine import LLMEngine
+
+    model_cfg = ModelConfig.from_pretrained(model_path)
+    weights = load_weights(model_path, dtype=dtype)
+    cfg = EngineConfig(
+        model=model_cfg,
+        scheduler=SchedulerConfig(
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_sequences=max_num_sequences,
+            prefill_chunk_size=prefill_chunk_size,
+            enable_chunked_prefill=enable_chunked_prefill,
+        ),
+        dtype=dtype,
+        device=device,
+    )
+    cfg.cache.block_size = block_size
+    cfg.cache.num_gpu_blocks = num_gpu_blocks
+    engine = LLMEngine.from_weights(cfg, weights)
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    eos = tokenizer.eos_token_id
+
+    @torch.no_grad()
+    def run(prompt_ids: List[List[int]], max_new_tokens: int, sampling) -> List[RequestResult]:
+        # 这一批（batch_size 条）同时提交给引擎，由 scheduler 并发调度
+        seqs = [engine.add_request(ids, max_new_tokens, sampling, eos) for ids in prompt_ids]
+        _sync(device)
+        engine.run()
+        _sync(device)
+        return [
+            RequestResult(
+                prompt_len=len(ids),
+                output_len=len(s.output_ids),
+                ttft_ms=s.ttft_ms,
+                tpot_ms=s.tpot_ms,
+                e2e_ms=s.e2e_ms,
+            )
+            for ids, s in zip(prompt_ids, seqs)
+        ]
+
+    return run, tokenizer, engine
+
+
+# ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
 def encode_prompts(tokenizer, prompts) -> List[List[int]]:
@@ -225,6 +281,10 @@ def benchmark(
     paged: bool = False,
     num_gpu_blocks: int = 0,
     block_size: int = 16,
+    max_num_batched_tokens: int = 2048,
+    max_num_sequences: int = 32,
+    prefill_chunk_size: int = 512,
+    enable_chunked_prefill: bool = True,
 ) -> BenchResult:
     if backend == "hf":
         run, tokenizer, engine = make_hf_backend(model_path, dtype, device)
@@ -232,6 +292,13 @@ def benchmark(
         run, tokenizer, engine = make_miniserve_backend(
             model_path, dtype, device, paged=paged,
             num_gpu_blocks=num_gpu_blocks, block_size=block_size,
+        )
+    elif backend == "miniserve-cb":
+        run, tokenizer, engine = make_miniserve_cb_backend(
+            model_path, dtype, device, num_gpu_blocks=num_gpu_blocks,
+            block_size=block_size, max_num_batched_tokens=max_num_batched_tokens,
+            max_num_sequences=max_num_sequences, prefill_chunk_size=prefill_chunk_size,
+            enable_chunked_prefill=enable_chunked_prefill,
         )
     else:
         raise ValueError(f"未知 backend: {backend}")
@@ -300,7 +367,7 @@ def benchmark(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backend", choices=["hf", "miniserve"], required=True)
+    ap.add_argument("--backend", choices=["hf", "miniserve", "miniserve-cb"], required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--max-new-tokens", type=int, default=32)
@@ -315,6 +382,10 @@ def main() -> None:
     ap.add_argument("--num-gpu-blocks", type=int, default=0,
                     help="paged 模式下块池大小（0=按显存自动估算）")
     ap.add_argument("--block-size", type=int, default=16)
+    ap.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    ap.add_argument("--max-num-sequences", type=int, default=32)
+    ap.add_argument("--prefill-chunk-size", type=int, default=512)
+    ap.add_argument("--no-chunked-prefill", action="store_true")
     args = ap.parse_args()
 
     res = benchmark(
@@ -330,6 +401,10 @@ def main() -> None:
         paged=args.paged,
         num_gpu_blocks=args.num_gpu_blocks,
         block_size=args.block_size,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        max_num_sequences=args.max_num_sequences,
+        prefill_chunk_size=args.prefill_chunk_size,
+        enable_chunked_prefill=not args.no_chunked_prefill,
     )
     print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
     suffix = "_paged" if (args.backend == "miniserve" and args.paged) else ""

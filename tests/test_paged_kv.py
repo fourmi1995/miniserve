@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from miniserve.cache import BlockAllocator, BlockTable, PagedKVCache, blocks_for  # noqa: E402
 from miniserve.config import EngineConfig, ModelConfig  # noqa: E402
-from miniserve.engine import LLMEngine  # noqa: E402
+from miniserve.engine import SerialLLMEngine  # noqa: E402
 from miniserve.model.loader import load_weights  # noqa: E402
 from miniserve.model.qwen2 import Qwen2ForCausalLM, SimpleKVCache  # noqa: E402
 
@@ -221,7 +221,7 @@ def test_quantized_block_size_does_not_change_output(tiny_model_dir):
 
 
 def test_engine_paged_greedy_matches_hf(tiny_model_dir):
-    """LLMEngine(paged=True) 的端到端 greedy 与 HF 一致。"""
+    """SerialLLMEngine(paged=True) 的端到端 greedy 与 HF 一致。"""
     from transformers import AutoModelForCausalLM
 
     hf = AutoModelForCausalLM.from_pretrained(str(tiny_model_dir)).eval()
@@ -236,7 +236,7 @@ def test_engine_paged_greedy_matches_hf(tiny_model_dir):
                           repetition_penalty=1.0, pad_token_id=0)[0, ids.shape[1]:].tolist()
 
     cfg = EngineConfig(model=model_cfg, dtype="float32", device="cpu")
-    engine = LLMEngine.from_weights(cfg, weights, paged=True)
+    engine = SerialLLMEngine.from_weights(cfg, weights, paged=True)
     res = engine.generate([ids[0].tolist()], max_new_tokens=16)[0]
     assert res.token_ids == ref, f"paged engine greedy 不一致:\n got={res.token_ids}\n ref={ref}"
     # 跑完所有块要还回去
@@ -252,8 +252,8 @@ def test_engine_paged_and_simple_agree(tiny_model_dir):
     torch.manual_seed(14)
     prompts = [torch.randint(1, 256, (1, 12), dtype=torch.long)[0].tolist() for _ in range(3)]
 
-    e_simple = LLMEngine.from_weights(cfg, weights, paged=False)
-    e_paged = LLMEngine.from_weights(cfg, weights, paged=True)
+    e_simple = SerialLLMEngine.from_weights(cfg, weights, paged=False)
+    e_paged = SerialLLMEngine.from_weights(cfg, weights, paged=True)
     out_s = [r.token_ids for r in e_simple.generate(prompts, max_new_tokens=12)]
     out_p = [r.token_ids for r in e_paged.generate(prompts, max_new_tokens=12)]
     assert out_s == out_p
