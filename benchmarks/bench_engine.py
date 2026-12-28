@@ -60,6 +60,7 @@ class BenchResult:
     max_mem_mb: float
     reserved_mb: float
     wall_s: float
+    kv_pool_mb: float = 0.0   # paged 模式下 KV 块池占的显存（hf / simple 后端为 0）
 
 
 def _percentile(values: List[float], p: float) -> float:
@@ -151,13 +152,15 @@ def make_hf_backend(model_path: str, dtype: str, device: str):
             )
         return out
 
-    return run, tokenizer
+    return run, tokenizer, None
 
 
 # ---------------------------------------------------------------------------
 # 后端：MiniServe
 # ---------------------------------------------------------------------------
-def make_miniserve_backend(model_path: str, dtype: str, device: str, paged: bool = False):
+def make_miniserve_backend(model_path: str, dtype: str, device: str,
+                           paged: bool = False, num_gpu_blocks: int = 0,
+                           block_size: int = 16):
     from miniserve.config import EngineConfig, ModelConfig
     from miniserve.model.loader import load_weights
     from miniserve.engine.engine import LLMEngine
@@ -165,6 +168,9 @@ def make_miniserve_backend(model_path: str, dtype: str, device: str, paged: bool
     model_cfg = ModelConfig.from_pretrained(model_path)
     weights = load_weights(model_path, dtype=dtype)
     cfg = EngineConfig(model=model_cfg, dtype=dtype, device=device)
+    # block_size / num_gpu_blocks 显式指定，保证不同次测量用的是同一个块池
+    cfg.cache.block_size = block_size
+    cfg.cache.num_gpu_blocks = num_gpu_blocks
     engine = LLMEngine.from_weights(cfg, weights, paged=paged)
 
     from transformers import AutoTokenizer
@@ -192,7 +198,7 @@ def make_miniserve_backend(model_path: str, dtype: str, device: str, paged: bool
             )
         return out
 
-    return run, tokenizer
+    return run, tokenizer, engine
 
 
 # ---------------------------------------------------------------------------
@@ -217,13 +223,21 @@ def benchmark(
     warmup: int = 2,
     repeats: int = 3,
     paged: bool = False,
+    num_gpu_blocks: int = 0,
+    block_size: int = 16,
 ) -> BenchResult:
     if backend == "hf":
-        run, tokenizer = make_hf_backend(model_path, dtype, device)
+        run, tokenizer, engine = make_hf_backend(model_path, dtype, device)
     elif backend == "miniserve":
-        run, tokenizer = make_miniserve_backend(model_path, dtype, device, paged=paged)
+        run, tokenizer, engine = make_miniserve_backend(
+            model_path, dtype, device, paged=paged,
+            num_gpu_blocks=num_gpu_blocks, block_size=block_size,
+        )
     else:
         raise ValueError(f"未知 backend: {backend}")
+    kv_pool_mb = 0.0
+    if engine is not None and getattr(engine, "kv_pool", None) is not None:
+        kv_pool_mb = engine.kv_pool.kv_bytes() / 1024**2
 
     prompts = build_prompts(n=num_prompts, seed=0)
     prompt_ids = encode_prompts(tokenizer, prompts)
@@ -280,6 +294,7 @@ def benchmark(
         max_mem_mb=round(mem, 2),
         reserved_mb=round(reserved, 2),
         wall_s=round(wall, 3),
+        kv_pool_mb=round(kv_pool_mb, 2),
     )
 
 
@@ -297,6 +312,9 @@ def main() -> None:
     ap.add_argument("--out", default=None)
     ap.add_argument("--paged", action="store_true",
                     help="miniserve 后端使用 Phase 2 的 PagedKVCache（否则用 SimpleKVCache）")
+    ap.add_argument("--num-gpu-blocks", type=int, default=0,
+                    help="paged 模式下块池大小（0=按显存自动估算）")
+    ap.add_argument("--block-size", type=int, default=16)
     args = ap.parse_args()
 
     res = benchmark(
@@ -310,6 +328,8 @@ def main() -> None:
         warmup=args.warmup,
         repeats=args.repeats,
         paged=args.paged,
+        num_gpu_blocks=args.num_gpu_blocks,
+        block_size=args.block_size,
     )
     print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
     suffix = "_paged" if (args.backend == "miniserve" and args.paged) else ""
