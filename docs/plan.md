@@ -195,6 +195,15 @@ miniserve/
 - `docker compose up` 或两条命令即可跑起来；README 里的每条数字都能被仓库内脚本复现。
 - `docs/design.md` 有「已知不足」小节：至少写 3 条真实缺陷（如无 CUDA Graph 的动态 shape 支持、无 swap、无 prefix cache 冲突处理、Triton split-KV 选 point 偏保守）。
 
+**实际交付（已完成）**
+- `miniserve/server/runner.py`（引擎独占线程 + 请求队列）、`api.py`（FastAPI + SSE + CLI）、
+  `benchmarks/bench_http.py`（并发曲线）、`tests/test_server.py`（4 用例）。
+- 三方对照（HTTP 线，32 请求，32 max_tokens）：MiniServe / vLLM(`--enforce-eager`) / vLLM(默认)，
+  数据在 `benchmarks/results/http*.json`，分析与归因写在 `docs/benchmark.md` §6 与 README。
+- **HF 没做 HTTP 线**：HF 没有官方 FastAPI 服务，用 `bench_engine.py --backend hf` 作为
+  引擎内基线代表（并发 1 串行，34.15 tok/s）。
+- `compare.md` 改用 `docs/benchmark.md` 承载（同一份数据表 + 归因）。
+
 ---
 
 ## 4. 基准测试规范（防止自欺欺人）
@@ -252,11 +261,12 @@ miniserve/
 
 ## 8. 里程碑清单（可勾）
 
-- [ ] Phase 0：计分板可复跑，HF 基线入库
-- [ ] Phase 1：手写 decoder，greedy 与 HF 逐 token 对齐
-- [ ] Phase 2：Paged KV，显存账本四栏，碎片对比实验
-- [ ] Phase 3：continuous batching + chunked prefill，吞吐对照表
-- [ ] Phase 4：≥3 个 kernel 优化 + 单变量消融数据
-- [ ] Phase 5：W4A16 + int8 KV，显存/精度/速度三张表
-- [ ] Phase 6：SSE 服务 + 三方对照 + README/design.md/已知不足
-- [ ] （可选）prefix cache 或 speculative decoding
+- [x] Phase 0：计分板可复跑，HF 基线入库
+- [x] Phase 1：手写 decoder，greedy 与 HF 逐 token 对齐
+- [x] Phase 2：Paged KV，显存账本四栏，碎片对比实验
+- [x] Phase 3：continuous batching + chunked prefill，吞吐对照表
+- [x] Phase 4：≥3 个 kernel 优化 + 单变量消融数据
+- [x] Phase 5：W4A16（int8 KV 未做）+ 显存/精度/速度三张表
+- [x] Phase 6：SSE 服务 + 三方对照 + README/design.md/已知不足
+- [ ] （可选）varlen prefill attention kernel、CUDA Graph、prefix cache、
+      GPTQ 校准、int8 KV cache、speculative decoding
