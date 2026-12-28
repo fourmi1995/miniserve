@@ -342,12 +342,25 @@ class Qwen2ForCausalLM:
                 need = (c.seq_len + 1 + block_size - 1) // block_size
                 while len(c.block_table) < need:
                     c.block_table.append(pool.allocator.allocate())
-            lens = torch.tensor([l + 1 for l in pre_lens], dtype=torch.int32, device=hidden.device)
-            max_blocks = max(1, max((l + block_size - 1) // block_size for l in lens.tolist()))
+            lens_list = [l + 1 for l in pre_lens]
+            lens = torch.tensor(lens_list, dtype=torch.int32, device=hidden.device)
+            max_blocks = max(1, max((l + block_size - 1) // block_size for l in lens_list))
             bt = torch.zeros((n_seq, max_blocks), dtype=torch.int32, device=hidden.device)
             for i, c in enumerate(caches):
                 blocks = c.block_table.as_list()
                 bt[i, :len(blocks)] = torch.tensor(blocks, dtype=torch.int32, device=hidden.device)
+
+            # ---- 预先算好「本 step 每条 seq 要写哪个 (block, slot)」----
+            # decode 时每条 seq 正好写 1 个 token，所以每层只需一次向量化索引，
+            # 而不是 N 次 Python 循环 + 2N 次 copy_（那是 28 层 × 16 并发 = 896 次 launch）。
+            write_block = torch.tensor(
+                [caches[i].block_table[pre_lens[i] // block_size] for i in range(n_seq)],
+                dtype=torch.long, device=hidden.device,
+            )
+            write_slot = torch.tensor(
+                [pre_lens[i] % block_size for i in range(n_seq)],
+                dtype=torch.long, device=hidden.device,
+            )
 
         for layer_idx in range(cfg.num_hidden_layers):
             layer = f"layers.{layer_idx}."
@@ -363,13 +376,10 @@ class Qwen2ForCausalLM:
             q, k = apply_rope(q, k, cos, sin)
 
             if use_flash:
-                # 1) 把这一步的 KV 写进分页池（不读回、不 materialize）
-                for i, c in enumerate(caches):
-                    c.write(
-                        k[i:i + 1].transpose(0, 1).unsqueeze(0),     # [1, n_kv, 1, hd]
-                        v[i:i + 1].transpose(0, 1).unsqueeze(0),
-                        layer_idx,
-                    )
+                # 1) 一次向量化写入：把 N 条 seq 的 (block, slot) 一起写进分页池
+                #    k: [N, n_kv, hd] -> pool.keys[layer, block, slot, n_kv, hd]
+                pool.keys[layer_idx, write_block, write_slot] = k
+                pool.values[layer_idx, write_block, write_slot] = v
                 # 2) 一次调用：所有 sequence、所有 head、按 KV block 切分并行
                 out = ops.paged_flash_decode(
                     q.contiguous(), pool.keys[layer_idx], pool.values[layer_idx],
@@ -405,6 +415,11 @@ class Qwen2ForCausalLM:
             gate, up = gate_up.chunk(2, dim=-1)
             mlp_out = self._linear(ops.silu_mul(gate, up), w[layer + "mlp.down_proj"])
             hidden = residual + mlp_out
+
+        if use_flash:
+            # flash 路径没有走 c.write()，这里补上 seq_len 推进（每层用的都是 pre_lens + 1）
+            for i, c in enumerate(caches):
+                c.seq_len = pre_lens[i] + 1
 
         # 只对每条 sequence 的最后一个位置算 lm_head（省掉 prefill 中间位置的巨型 logits）
         last_hidden = hidden[torch.tensor(last_indices, device=hidden.device)]

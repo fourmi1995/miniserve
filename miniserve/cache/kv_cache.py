@@ -73,6 +73,9 @@ class SequenceKVCache:
         """把本 step 的 KV 写进块表对应的槽位，不 materialize。
 
         key/value: [1, n_kv_head, q_len, head_dim]。返回后 seq_len 只在最后一层推进。
+
+        q_len == 1（decode）是热路径：一次索引拷贝即可，不要按 token 循环。
+        多个 token（prefill chunk）时才按 (块, 槽位) 分批处理。
         """
         pool = self.pool
         block_size = pool.block_size
@@ -84,12 +87,42 @@ class SequenceKVCache:
         while len(self.block_table) < need:
             self.block_table.append(pool.allocator.allocate())
 
-        for offset in range(q_len):
-            pos = seq_start + offset
+        if q_len == 1:
+            pos = seq_start
             block_id = self.block_table[pos // block_size]
             slot = pos % block_size
-            pool.keys[layer_idx, block_id, slot].copy_(key[0, :, offset])
-            pool.values[layer_idx, block_id, slot].copy_(value[0, :, offset])
+            # key: [1, n_kv, 1, hd] -> 直接写到 pool 的 (block, slot, n_kv, hd)
+            pool.keys[layer_idx, block_id, slot].copy_(key[0, :, 0])
+            pool.values[layer_idx, block_id, slot].copy_(value[0, :, 0])
+        elif seq_start % block_size == 0:
+            # 对齐写入：整段写进连续的块，可以一次索引完成
+            n_blocks = q_len // block_size
+            if n_blocks > 0:
+                blocks = self.block_table[seq_start // block_size: seq_start // block_size + n_blocks]
+                idx = torch.tensor(blocks, dtype=torch.long, device=key.device)
+                # key[0]: [n_kv, q_len, hd] -> [n_kv, n_blocks, bs, hd] -> [n_blocks, bs, n_kv, hd]
+                kk = key[0, :, : n_blocks * block_size].view(
+                    key.shape[1], n_blocks, block_size, key.shape[-1]
+                ).permute(1, 2, 0, 3)
+                vv = value[0, :, : n_blocks * block_size].view(
+                    value.shape[1], n_blocks, block_size, value.shape[-1]
+                ).permute(1, 2, 0, 3)
+                pool.keys[layer_idx, idx] = kk
+                pool.values[layer_idx, idx] = vv
+            # 剩下的不足一个块的部分，仍按 token 写
+            for offset in range(n_blocks * block_size, q_len):
+                pos = seq_start + offset
+                block_id = self.block_table[pos // block_size]
+                slot = pos % block_size
+                pool.keys[layer_idx, block_id, slot].copy_(key[0, :, offset])
+                pool.values[layer_idx, block_id, slot].copy_(value[0, :, offset])
+        else:
+            for offset in range(q_len):
+                pos = seq_start + offset
+                block_id = self.block_table[pos // block_size]
+                slot = pos % block_size
+                pool.keys[layer_idx, block_id, slot].copy_(key[0, :, offset])
+                pool.values[layer_idx, block_id, slot].copy_(value[0, :, offset])
 
         if layer_idx == pool.num_layers - 1:
             self.seq_len = seq_end
