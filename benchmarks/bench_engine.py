@@ -157,7 +157,7 @@ def make_hf_backend(model_path: str, dtype: str, device: str):
 # ---------------------------------------------------------------------------
 # 后端：MiniServe
 # ---------------------------------------------------------------------------
-def make_miniserve_backend(model_path: str, dtype: str, device: str):
+def make_miniserve_backend(model_path: str, dtype: str, device: str, paged: bool = False):
     from miniserve.config import EngineConfig, ModelConfig
     from miniserve.model.loader import load_weights
     from miniserve.engine.engine import LLMEngine
@@ -165,7 +165,7 @@ def make_miniserve_backend(model_path: str, dtype: str, device: str):
     model_cfg = ModelConfig.from_pretrained(model_path)
     weights = load_weights(model_path, dtype=dtype)
     cfg = EngineConfig(model=model_cfg, dtype=dtype, device=device)
-    engine = LLMEngine.from_weights(cfg, weights)
+    engine = LLMEngine.from_weights(cfg, weights, paged=paged)
 
     from transformers import AutoTokenizer
 
@@ -216,11 +216,12 @@ def benchmark(
     device: str = "cuda",
     warmup: int = 2,
     repeats: int = 3,
+    paged: bool = False,
 ) -> BenchResult:
     if backend == "hf":
         run, tokenizer = make_hf_backend(model_path, dtype, device)
     elif backend == "miniserve":
-        run, tokenizer = make_miniserve_backend(model_path, dtype, device)
+        run, tokenizer = make_miniserve_backend(model_path, dtype, device, paged=paged)
     else:
         raise ValueError(f"未知 backend: {backend}")
 
@@ -294,6 +295,8 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--paged", action="store_true",
+                    help="miniserve 后端使用 Phase 2 的 PagedKVCache（否则用 SimpleKVCache）")
     args = ap.parse_args()
 
     res = benchmark(
@@ -306,10 +309,12 @@ def main() -> None:
         device=args.device,
         warmup=args.warmup,
         repeats=args.repeats,
+        paged=args.paged,
     )
     print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
+    suffix = "_paged" if (args.backend == "miniserve" and args.paged) else ""
     out_path = args.out or str(
-        WORKLOAD_DIR / "results" / f"baseline_{args.backend}_b{args.batch}.json"
+        WORKLOAD_DIR / "results" / f"baseline_{args.backend}{suffix}_b{args.batch}.json"
     )
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(json.dumps(asdict(res), ensure_ascii=False, indent=2), encoding="utf-8")

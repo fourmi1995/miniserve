@@ -115,6 +115,10 @@ class KVCacheProtocol:
     def get_seq_length(self) -> int:
         raise NotImplementedError
 
+    def free(self) -> None:
+        """释放该序列占用的资源（SimpleKVCache 是 no-op，PagedKVCache 会归还块）。"""
+        return None
+
 
 class SimpleKVCache(KVCacheProtocol):
     """连续布局的 KV cache：给 Phase 1 用，验证模型正确性。
