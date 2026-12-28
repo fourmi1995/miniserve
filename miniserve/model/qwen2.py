@@ -18,14 +18,12 @@ import torch
 import torch.nn.functional as F
 
 from ..config import ModelConfig
+from . import ops
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    input_dtype = x.dtype
-    x = x.to(torch.float32)
-    variance = x.pow(2).mean(-1, keepdim=True)
-    x = x * torch.rsqrt(variance + eps)
-    return (weight * x.to(input_dtype))
+    """RMSNorm。GPU 上走 Triton（ops.rms_norm），否则走这里等价的 torch 实现。"""
+    return ops.rms_norm(x, weight, eps)
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -239,7 +237,7 @@ class Qwen2ForCausalLM:
         normed = rms_norm(hidden_states, w[layer + "post_attention_layernorm"], cfg.rms_norm_eps)
         gate_up = self._linear(normed, w[layer + "mlp.gate_up"])
         gate, up = gate_up.chunk(2, dim=-1)
-        mlp_out = F.silu(gate) * up
+        mlp_out = ops.silu_mul(gate, up)
         mlp_out = self._linear(mlp_out, w[layer + "mlp.down_proj"])
         return residual + mlp_out
 
@@ -311,11 +309,45 @@ class Qwen2ForCausalLM:
         cfg = self.config
         w = self.weights
         T = input_ids.shape[0]
+        n_seq = len(cu_seqlens) - 1
         hidden = F.embedding(input_ids, w["embed_tokens"])            # [T, hidden]
         cos, sin = self.rotary.cos_sin(positions.unsqueeze(0), hidden.dtype)
         # cos/sin: [1, 1, T, head_dim] -> 取 [T, 1, head_dim]，与 q 的 [T, n_head, hd] 广播
         cos = cos[0, 0].unsqueeze(1)
         sin = sin[0, 0].unsqueeze(1)
+
+        n_head = cfg.num_attention_heads
+        n_kv = cfg.num_key_value_heads
+        hd = cfg.head_dim
+        n_rep = cfg.num_key_value_groups
+
+        # 是否走「纯 decode + paged KV + Triton」的 flash-decoding 路径：
+        # 每条 sequence 这一 step 只喂 1 个 token，且 cache 是分页的。
+        all_decode_1tok = all(cu_seqlens[i + 1] - cu_seqlens[i] == 1 for i in range(n_seq))
+        paged_caches = [c for c in caches if hasattr(c, "block_table")]
+        use_flash = (
+            all_decode_1tok
+            and len(paged_caches) == len(caches)
+            and ops.triton_enabled()
+            and hidden.is_cuda
+        )
+        # flash 路径需要「写入后的 seq_len」= 写入前 seq_len + 1（seq_len 只在最后一层推进）
+        pre_lens = [c.seq_len for c in caches] if use_flash else None
+        if use_flash:
+            # 循环外一次性把块申请好、把块表/长度搬上 GPU —— 否则 28 层每层都要
+            # torch.tensor(list) 触发 host->device 同步，把 kernel 收益全吃掉。
+            pool = caches[0].pool
+            block_size = pool.block_size
+            for c in caches:
+                need = (c.seq_len + 1 + block_size - 1) // block_size
+                while len(c.block_table) < need:
+                    c.block_table.append(pool.allocator.allocate())
+            lens = torch.tensor([l + 1 for l in pre_lens], dtype=torch.int32, device=hidden.device)
+            max_blocks = max(1, max((l + block_size - 1) // block_size for l in lens.tolist()))
+            bt = torch.zeros((n_seq, max_blocks), dtype=torch.int32, device=hidden.device)
+            for i, c in enumerate(caches):
+                blocks = c.block_table.as_list()
+                bt[i, :len(blocks)] = torch.tensor(blocks, dtype=torch.int32, device=hidden.device)
 
         for layer_idx in range(cfg.num_hidden_layers):
             layer = f"layers.{layer_idx}."
@@ -325,30 +357,44 @@ class Qwen2ForCausalLM:
             qkv = self._linear(normed, w[layer + "self_attn.qkv"], qkv_bias)
             q, k, v, _, _, _ = self._split_qkv(qkv, qkv_bias)
 
-            n_head = cfg.num_attention_heads
-            n_kv = cfg.num_key_value_heads
-            hd = cfg.head_dim
             q = q.view(T, n_head, hd)
             k = k.view(T, n_kv, hd)
             v = v.view(T, n_kv, hd)
             q, k = apply_rope(q, k, cos, sin)
 
-            attn_out = torch.empty_like(q).view(T, n_head * hd)
-            for i in range(len(cu_seqlens) - 1):
-                s, e = cu_seqlens[i], cu_seqlens[i + 1]
-                q_i = q[s:e].transpose(0, 1).unsqueeze(0)      # [1, h, q_len, d]
-                k_i = k[s:e].transpose(0, 1).unsqueeze(0)
-                v_i = v[s:e].transpose(0, 1).unsqueeze(0)
-                k_i, v_i = caches[i].update(k_i, v_i, layer_idx)   # 写入并返回全量 KV
-                q_len = e - s
-                out_i = attention(
-                    q_i, k_i, v_i,
-                    scaling=1.0 / math.sqrt(hd),
-                    n_rep=cfg.num_key_value_groups,
-                    is_causal=True,          # q_len==1 时该 mask 退化为空操作
-                    q_len=q_len,
-                )                             # [1, h, q_len, d]
-                attn_out[s:e] = out_i[0].transpose(0, 1).contiguous().view(q_len, n_head * hd)
+            if use_flash:
+                # 1) 把这一步的 KV 写进分页池（不读回、不 materialize）
+                for i, c in enumerate(caches):
+                    c.write(
+                        k[i:i + 1].transpose(0, 1).unsqueeze(0),     # [1, n_kv, 1, hd]
+                        v[i:i + 1].transpose(0, 1).unsqueeze(0),
+                        layer_idx,
+                    )
+                # 2) 一次调用：所有 sequence、所有 head、按 KV block 切分并行
+                out = ops.paged_flash_decode(
+                    q.contiguous(), pool.keys[layer_idx], pool.values[layer_idx],
+                    bt, lens,
+                    n_rep=n_rep, block_size=block_size,
+                    sm_scale=1.0 / math.sqrt(hd),
+                )                                             # [N, n_head, hd]
+                attn_out = out.reshape(T, n_head * hd)
+            else:
+                attn_out = torch.empty_like(q).view(T, n_head * hd)
+                for i in range(n_seq):
+                    s, e = cu_seqlens[i], cu_seqlens[i + 1]
+                    q_i = q[s:e].transpose(0, 1).unsqueeze(0)      # [1, h, q_len, d]
+                    k_i = k[s:e].transpose(0, 1).unsqueeze(0)
+                    v_i = v[s:e].transpose(0, 1).unsqueeze(0)
+                    k_i, v_i = caches[i].update(k_i, v_i, layer_idx)   # 写入并返回全量 KV
+                    q_len = e - s
+                    out_i = attention(
+                        q_i, k_i, v_i,
+                        scaling=1.0 / math.sqrt(hd),
+                        n_rep=n_rep,
+                        is_causal=True,          # q_len==1 时该 mask 退化为空操作
+                        q_len=q_len,
+                    )                             # [1, h, q_len, d]
+                    attn_out[s:e] = out_i[0].transpose(0, 1).contiguous().view(q_len, n_head * hd)
 
             attn_out = self._linear(attn_out.view(T, n_head * hd), w[layer + "self_attn.o_proj"])
             hidden = residual + attn_out
@@ -357,7 +403,7 @@ class Qwen2ForCausalLM:
             normed = rms_norm(hidden, w[layer + "post_attention_layernorm"], cfg.rms_norm_eps)
             gate_up = self._linear(normed, w[layer + "mlp.gate_up"])
             gate, up = gate_up.chunk(2, dim=-1)
-            mlp_out = self._linear(F.silu(gate) * up, w[layer + "mlp.down_proj"])
+            mlp_out = self._linear(ops.silu_mul(gate, up), w[layer + "mlp.down_proj"])
             hidden = residual + mlp_out
 
         # 只对每条 sequence 的最后一个位置算 lm_head（省掉 prefill 中间位置的巨型 logits）

@@ -68,6 +68,32 @@ class SequenceKVCache:
 
         return self.materialize(layer_idx, length=seq_end)
 
+    # ---- 只写入、不读回（Phase 4 decode 走 flash-decoding 时用）----
+    def write(self, key: torch.Tensor, value: torch.Tensor, layer_idx: int) -> None:
+        """把本 step 的 KV 写进块表对应的槽位，不 materialize。
+
+        key/value: [1, n_kv_head, q_len, head_dim]。返回后 seq_len 只在最后一层推进。
+        """
+        pool = self.pool
+        block_size = pool.block_size
+        q_len = key.shape[-2]
+        seq_start = self.seq_len
+        seq_end = seq_start + q_len
+
+        need = blocks_for(seq_end, block_size)
+        while len(self.block_table) < need:
+            self.block_table.append(pool.allocator.allocate())
+
+        for offset in range(q_len):
+            pos = seq_start + offset
+            block_id = self.block_table[pos // block_size]
+            slot = pos % block_size
+            pool.keys[layer_idx, block_id, slot].copy_(key[0, :, offset])
+            pool.values[layer_idx, block_id, slot].copy_(value[0, :, offset])
+
+        if layer_idx == pool.num_layers - 1:
+            self.seq_len = seq_end
+
     # ---- 读取 ----
     def materialize(self, layer_idx: int, length: int | None = None) -> Tuple[torch.Tensor, torch.Tensor]:
         """按逻辑顺序把已有 KV 拼成连续张量 [1, n_kv_head, seq_len, head_dim]。
