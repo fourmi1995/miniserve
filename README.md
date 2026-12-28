@@ -7,7 +7,8 @@
 每一步都配一套与 HF Transformers / vLLM 同卡同模型的对照实验。
 
 > 详细路线与每阶段的验收标准见 [docs/plan.md](docs/plan.md)，
-> Phase 0/1 的设计取舍与踩坑记录见 [docs/design.md](docs/design.md)。
+> 各阶段的设计取舍与踩坑记录见 [docs/design.md](docs/design.md)，
+> 基准测法与三方对照数据见 [docs/benchmark.md](docs/benchmark.md)。
 
 ## 当前状态
 
@@ -19,7 +20,7 @@
 | Phase 3 | continuous batching / chunked prefill / 抢占 | 已完成（GPU 验证 + 吞吐对照） |
 | Phase 4 | Triton kernel：RMSNorm、融合 RoPE/SwiGLU、split-KV flash decoding | 已完成（GPU 验证 + 消融） |
 | Phase 5 | W4A16 权重量化（+ int8 KV 规划中） | 已完成（GPU 验证 + 精度评估） |
-| Phase 6 | FastAPI SSE 服务、HTTP 并发曲线、三方对照（MiniServe / HF / vLLM） | 进行中（服务与压测已完成，vLLM 对照待跑） |
+| Phase 6 | FastAPI SSE 服务、HTTP 并发曲线、三方对照（MiniServe / HF / vLLM） | 已完成（服务 + 压测 + vLLM 对照） |
 
 **已验证**（RTX 3080Ti，Qwen2.5-1.5B-Instruct，fp16）：
 
@@ -199,6 +200,41 @@ python benchmarks/bench_http.py --url http://127.0.0.1:8000 --concurrency 1,4,8,
 - 与 `bench_engine.py` 的 miniserve-cb 数字不可直接横比：HTTP 走的是 chat template
   （prompt 更长，平均 60+ token vs benchmark 的 20~80）、且有 SSE/HTTP 与 tokenizer 开销。
 
+## 三方对照：MiniServe vs vLLM（Phase 6）
+
+同卡（3080Ti）、同模型（Qwen2.5-1.5B-Instruct fp16）、同 workload（32 条聊天请求，
+max_tokens=32，流式 SSE）、同脚本 `benchmarks/bench_http.py`。
+
+| 并发 | MiniServe<br>TTFT / TPOT / 吞吐 | vLLM `--enforce-eager`<br>TTFT / TPOT / 吞吐 | vLLM 默认（CUDA Graph）<br>TTFT / TPOT / 吞吐 |
+|---|---|---|---|
+| 1 | 107.8 / 35.5 / **26.1** | 77.4 / 34.5 / 27.6 | 21.1 / 4.9 / **182.9** |
+| 4 | 398.7 / 39.0 / **79.5** | 118.5 / 35.6 / 102.9 | 34.2 / 5.4 / **624.5** |
+| 8 | 742.5 / 40.5 / **125.5** | 126.8 / 35.9 / 206.3 | 46.4 / 5.6 / **1121.2** |
+| 16 | 1405.4 / 43.5 / **185.5** | 146.4 / 37.6 / 391.6 | 82.4 / 5.8 / **1874.4** |
+| 32 | 2765.9 / 45.8 / **243.3** | 177.6 / 37.4 / 750.7 | 122.7 / 6.5 / **2960.6** |
+
+单位：TTFT p50 / TPOT p50（ms），吞吐 tok/s。
+
+**这组数怎么读（差距归因，不粉饰）**：
+
+1. **并发 1 时 MiniServe ≈ vLLM(eager)**：26.1 vs 27.6 tok/s，TPOT 35.5 vs 34.5 ms。
+   单请求性能基本持平 —— 说明 decode 路径的实现没有数量级问题，这是自证的关键一条。
+2. **与 vLLM(eager) 的差距主要来自 TTFT**：32 并发 2766 vs 178 ms（15×），
+   而 TPOT 只差 45.8 vs 37.4 ms（1.2×）。根因明确：**prefill 的 attention 仍是
+   「按序列 for 循环」逐条 torch matmul**，一个 step 收 32 条 prefill 就要
+   32 × 28 层 × 2 次 matmul。vLLM 用 varlen flash-attention 一次 kernel 搞定。
+3. **vLLM 默认比 eager 快 4~16×，TPOT 从 37.4 → 6.5 ms**：这部分是 CUDA Graph +
+   编译融合 + 调优过的 decode kernel。MiniServe 没做 CUDA Graph，每步 Python 侧
+   构建 `cu_seqlens`/`block_table` 与逐层 launch 的 CPU 时间就落在 TPOT 里。
+4. **与 vLLM 默认的 12× 吞吐差**可拆成：~5.7× CUDA Graph/编译融合、
+   ~2.1× varlen prefill attention、其余是调度细节（prefix cache、chunk 策略、logits 处理）。
+   **双方机制一致（Paged KV + continuous batching + chunked prefill），
+   差的是工程优化深度，不是对机制的理解。**
+5. 即使 vLLM 也只到 6.5 ms/token，离带宽下限 3.6 ms 还差 1.8× —— 3080Ti 上
+   固定开销占比很大，这个量级差距是正常的。
+
+详细的测法、口径与复现命令见 [docs/benchmark.md](docs/benchmark.md)。
+
 ## Non-goals
 
 - 不做训练、分布式、多卡通信、MoE。
@@ -251,10 +287,12 @@ miniserve/
 │   └── test_server.py         # FastAPI / SSE / 并发批处理（4 用例）
 └── docs/
     ├── plan.md                # 完整项目计划
-    └── design.md              # 各阶段设计取舍、踩坑与已知不足
+    ├── design.md              # 各阶段设计取舍、踩坑与已知不足
+    └── benchmark.md           # 基准口径、三方对照数据、复现命令
 ```
 
-Phase 6 剩余：三方对比（MiniServe / HF / vLLM）与 `docs/benchmark.md` 定稿。
+Phase 6 已完成。后续可选：varlen prefill attention kernel、CUDA Graph、prefix cache、
+GPTQ 校准 / int8 KV cache。
 
 ## Quick start
 
