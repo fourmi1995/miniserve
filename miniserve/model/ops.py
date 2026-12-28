@@ -1,0 +1,436 @@
+"""Triton 算子层（Phase 4）：RMSNorm / 融合 SwiGLU / 融合 RoPE / split-KV Flash-Decoding。
+
+设计原则
+--------
+1. **每个算子都有 torch 回退实现**。没有 Triton（macOS、CPU）时自动走回退，
+   这样同一套代码既能在本地跑单测，也能在 3080Ti 上跑真 kernel。
+2. 回退实现与 kernel 实现**数值定义完全一致**，单测直接对着回退比。
+3. 全局开关 `set_triton(True/False)` 用于**单变量消融**：关掉时全部走 torch。
+
+数值注意（Phase 1 踩过的坑，kernel 里必须遵守）
+------------------------------------------------
+- Qwen2.5-1.5B 在 fp16 下 q/k 的 absmax 可达 100/300，qk^T 原始分数到 2e4，
+  fp16 会溢出成 inf → 整段 NaN。所以 attention 的分数、softmax 的
+  累加、以及 Flash-Decoding 的 online softmax 全部在 **fp32** 里做。
+- RMSNorm 的方差也必须在 fp32 里累加。
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+TRITON_AVAILABLE = False
+try:  # pragma: no cover - 取决于运行环境
+    import triton
+    import triton.language as tl
+
+    TRITON_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+
+
+_TRITON_ENABLED = True
+
+
+def set_triton(enabled: bool) -> None:
+    """全局开关：False 时所有算子走 torch 回退（消融用）。"""
+    global _TRITON_ENABLED
+    _TRITON_ENABLED = bool(enabled)
+
+
+def triton_enabled() -> bool:
+    return _TRITON_ENABLED and TRITON_AVAILABLE
+
+
+def _use(flag: Optional[bool]) -> bool:
+    return triton_enabled() if flag is None else (flag and TRITON_AVAILABLE)
+
+
+# ===========================================================================
+# RMSNorm（含残差融合）
+# ===========================================================================
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _rms_norm_kernel(
+        X, R, W, Y, OUT_R,
+        eps,
+        stride_xr, stride_xc,
+        N,
+        HAS_R: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_N)
+        mask = cols < N
+
+        x = tl.load(X + row * stride_xr + cols * stride_xc, mask=mask, other=0.0).to(tl.float32)
+        if HAS_R:
+            r = tl.load(R + row * stride_xr + cols * stride_xc, mask=mask, other=0.0).to(tl.float32)
+            x = x + r
+            tl.store(OUT_R + row * stride_xr + cols * stride_xc, x.to(Y.dtype.element_ty), mask=mask)
+
+        var = tl.sum(x * x, axis=0) / N
+        rrms = tl.rsqrt(var + eps)
+        w = tl.load(W + cols * stride_xc, mask=mask, other=0.0).to(tl.float32)
+        tl.store(Y + row * stride_xr + cols * stride_xc, (x * rrms * w).to(Y.dtype.element_ty), mask=mask)
+
+    def _rms_norm_triton(x: torch.Tensor, weight: torch.Tensor, eps: float,
+                         residual: Optional[torch.Tensor] = None):
+        n = x.shape[-1]
+        x2 = x.contiguous()
+        y = torch.empty_like(x2)
+        out_r = torch.empty_like(x2) if residual is not None else x2
+        r = residual.contiguous() if residual is not None else x2
+        block = triton.next_power_of_2(n)
+        _rms_norm_kernel[(x2.numel() // n,)](
+            x2, r, weight, y, out_r,
+            eps,
+            x2.stride(0), x2.stride(1),
+            n,
+            residual is not None,
+            BLOCK_N=block,
+        )
+        return (y, out_r) if residual is not None else y
+
+
+def rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: Optional[torch.Tensor] = None,
+    use_triton: Optional[bool] = None,
+):
+    """RMSNorm，可选把残差相加一起融进来。
+
+    residual 不为 None 时返回 (normed, hidden)，其中 hidden = x + residual，
+    这样调用方可以省掉一次单独的加法 kernel 与一次显存往返。
+    """
+    if x.is_cuda and _use(use_triton):
+        return _rms_norm_triton(x, weight, eps, residual)
+
+    # ---- torch 回退 ----
+    if residual is not None:
+        x = x + residual
+        hidden = x
+    else:
+        hidden = None
+    dtype = x.dtype
+    xf = x.to(torch.float32)
+    var = xf.pow(2).mean(-1, keepdim=True)
+    normed = (weight * (xf * torch.rsqrt(var + eps)).to(dtype))
+    return (normed, hidden) if residual is not None else normed
+
+
+# ===========================================================================
+# 融合 SwiGLU：silu(gate) * up
+# ===========================================================================
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _silu_mul_kernel(G, U, OUT, n_elem, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elem
+        g = tl.load(G + offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(U + offs, mask=mask, other=0.0).to(tl.float32)
+        y = (g * tl.sigmoid(g)) * u
+        tl.store(OUT + offs, y.to(OUT.dtype.element_ty), mask=mask)
+
+    def _silu_mul_triton(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(gate)
+        n = gate.numel()
+        block = 1024
+        _silu_mul_kernel[(triton.cdiv(n, block),)](gate, up, out, n, BLOCK=block)
+        return out
+
+
+def silu_mul(gate: torch.Tensor, up: torch.Tensor, use_triton: Optional[bool] = None) -> torch.Tensor:
+    """silu(gate) * up，一个 kernel 完成（省一次中间张量与一次读写）。"""
+    if gate.is_cuda and _use(use_triton):
+        return _silu_mul_triton(gate, up)
+    return F.silu(gate) * up
+
+
+# ===========================================================================
+# 融合 RoPE
+# ===========================================================================
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _rope_kernel(
+        X, OUT, COS, SIN,
+        n_head,
+        stride_tok, stride_head, stride_cos,
+        HALF: tl.constexpr,
+    ):
+        # row = token * n_head + head
+        row = tl.program_id(0)
+        tok = row // n_head
+        head = row % n_head
+        offs = tl.arange(0, HALF)
+
+        base = tok * stride_tok + head * stride_head
+        cbase = tok * stride_cos
+        x1 = tl.load(X + base + offs).to(tl.float32)
+        x2 = tl.load(X + base + HALF + offs).to(tl.float32)
+        c1 = tl.load(COS + cbase + offs).to(tl.float32)
+        c2 = tl.load(COS + cbase + HALF + offs).to(tl.float32)
+        s1 = tl.load(SIN + cbase + offs).to(tl.float32)
+        s2 = tl.load(SIN + cbase + HALF + offs).to(tl.float32)
+
+        # 对应 rotate_half 的 (-x2, x1) 形式：
+        #   out[0:half]  = x1 * cos - x2 * sin
+        #   out[half:]   = x2 * cos + x1 * sin
+        # （RoPE 里 cos[:half] == cos[half:]，这里仍分开取，保持表达式通用）
+        o1 = x1 * c1 - x2 * s1
+        o2 = x2 * c2 + x1 * s2
+        tl.store(OUT + base + offs, o1.to(OUT.dtype.element_ty))
+        tl.store(OUT + base + HALF + offs, o2.to(OUT.dtype.element_ty))
+
+    def _rope_triton(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        # x: [T, h, hd]；cos/sin: [T, hd] 或 [T, 1, hd]
+        # 要求 x 连续：kernel 里按 row = tok*h + head、行内 stride = hd 寻址
+        t, h, hd = x.shape
+        x = x.contiguous()
+        out = torch.empty_like(x)
+        cos2 = cos.reshape(t, hd).contiguous()
+        sin2 = sin.reshape(t, hd).contiguous()
+        _rope_kernel[(t * h,)](
+            x, out, cos2, sin2,
+            h,
+            x.stride(0),                     # token 维 stride（= h*hd）
+            x.stride(1),                     # head 维 stride（= hd）
+            cos2.stride(0),
+            HALF=hd // 2,
+        )
+        return out
+
+
+def apply_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    use_triton: Optional[bool] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """RoPE，作用在 [T, n_head, head_dim] 布局上（forward_packed 用）。
+
+    cos/sin 形状 [T, 1, head_dim] 或 [T, head_dim]；half 旋转公式：
+        out[:half] = x1 * cos - x2 * sin
+        out[half:] = x2 * cos + x1 * sin
+    """
+    if q.is_cuda and _use(use_triton):
+        return _rope_triton(q, cos, sin), _rope_triton(k, cos, sin)
+
+    def _ref(x):
+        d = x.shape[-1] // 2
+        x1, x2 = x[..., :d], x[..., d:]
+        c1, c2 = cos[..., :d], cos[..., d:]
+        s1, s2 = sin[..., :d], sin[..., d:]
+        return torch.cat((x1 * c1 - x2 * s1, x2 * c2 + x1 * s2), dim=-1)
+
+    return _ref(q), _ref(k)
+
+
+def rotate_half(x: torch.Tensor) -> torch.Tensor:
+    d = x.shape[-1] // 2
+    return torch.cat((-x[..., d:], x[..., :d]), dim=-1)
+
+
+# ===========================================================================
+# split-KV Flash-Decoding（decode 阶段最重要的一个 kernel）
+# ===========================================================================
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _flash_decode_split_kernel(
+        Q, K, V, BT, SL,
+        KS, VS,
+        PART_ACC, PART_M, PART_L,
+        stride_qn, stride_qh,
+        stride_kb, stride_ks, stride_kh,
+        stride_vb, stride_vs, stride_vh,
+        stride_btn, stride_btb,
+        stride_pn, stride_ph, stride_ps,
+        stride_sb, stride_ss, stride_sh,
+        n_rep,
+        sm_scale,
+        blocks_per_split,
+        IS_INT8: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        seq = tl.program_id(0)
+        head = tl.program_id(1)
+        split = tl.program_id(2)
+
+        kv_head = head // n_rep
+        seq_len = tl.load(SL + seq)
+        n_blocks = (seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+
+        start_b = split * blocks_per_split
+        end_b = tl.minimum(start_b + blocks_per_split, n_blocks)
+
+        offs_d = tl.arange(0, BLOCK_D)
+        offs_t = tl.arange(0, BLOCK_SIZE)
+
+        q = tl.load(Q + seq * stride_qn + head * stride_qh + offs_d).to(tl.float32)
+
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+        for bi in range(start_b, end_b):
+            blk = tl.load(BT + seq * stride_btn + bi * stride_btb)
+            k_base = blk.to(tl.int64) * stride_kb + kv_head * stride_kh
+            k = tl.load(
+                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :]
+            ).to(tl.float32)
+            if IS_INT8:
+                # scale 布局 [num_blocks, block_size, n_kv]，与 KV 的 stride 不同
+                ks = tl.load(
+                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                ).to(tl.float32)
+                k = k * ks[:, None]
+
+            qk = tl.sum(q[None, :] * k, axis=1) * sm_scale
+
+            # 该 block 内超出一个 seq_len 的位置要屏蔽
+            valid = (bi * BLOCK_SIZE + offs_t) < seq_len
+            qk = tl.where(valid, qk, -float("inf"))
+
+            m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+            p = tl.exp(qk - m_new)
+            alpha = tl.exp(m_i - m_new)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+
+            v_base = blk.to(tl.int64) * stride_vb + kv_head * stride_vh
+            v = tl.load(
+                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :]
+            ).to(tl.float32)
+            if IS_INT8:
+                vs = tl.load(VS + blk.to(tl.int64) * stride_sb + kv_head * stride_sh + offs_t * stride_ss).to(tl.float32)
+                v = v * vs[:, None]
+
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            m_i = m_new
+
+        # 存未归一化的 acc + m + l，第二段在 torch 里做（张量很小，没必要再写一个 kernel）
+        tl.store(PART_M + (seq * stride_pn + head * stride_ph + split * stride_ps), m_i)
+        tl.store(PART_L + (seq * stride_pn + head * stride_ph + split * stride_ps), l_i)
+        tl.store(
+            PART_ACC + ((seq * stride_pn + head * stride_ph + split * stride_ps) * BLOCK_D) + offs_d,
+            acc,
+        )
+
+
+def paged_flash_decode(
+    q: torch.Tensor,                    # [N, n_head, head_dim]（decode：每条 sequence 一个 token）
+    k_cache: torch.Tensor,              # [num_blocks, block_size, n_kv_head, head_dim]
+    v_cache: torch.Tensor,
+    block_tables: torch.Tensor,         # [N, max_blocks] int32，-1 或越界部分不会读到
+    seq_lens: torch.Tensor,             # [N] int32
+    *,
+    n_rep: int,
+    block_size: int,
+    sm_scale: float,
+    k_scales: Optional[torch.Tensor] = None,   # int8 KV 时 [num_blocks, block_size, n_kv_head]
+    v_scales: Optional[torch.Tensor] = None,
+    use_triton: Optional[bool] = None,
+    max_splits: int = 8,
+    split_blocks: int = 4,
+) -> torch.Tensor:
+    """分页 KV 上的 split-KV flash decoding。
+
+    返回 [N, n_head, head_dim]。torch 回退路径走「gather KV + 普通 attention」，
+    用于 CPU 单测与无 Triton 环境。
+    """
+    n_seq, n_head, head_dim = q.shape
+    if n_seq == 0:
+        return q
+
+    if q.is_cuda and _use(use_triton):
+        max_blocks = int(seq_lens.max().item() + block_size - 1) // block_size
+        max_blocks = max(1, max_blocks)
+        num_splits = max(1, min(max_splits, math.ceil(max_blocks / split_blocks)))
+        blocks_per_split = max(1, math.ceil(max_blocks / num_splits))
+        num_splits = max(1, math.ceil(max_blocks / blocks_per_split))
+
+        part_acc = torch.zeros(
+            (n_seq, n_head, num_splits, head_dim), dtype=torch.float32, device=q.device
+        )
+        part_m = torch.full(
+            (n_seq, n_head, num_splits), float("-inf"), dtype=torch.float32, device=q.device
+        )
+        part_l = torch.zeros((n_seq, n_head, num_splits), dtype=torch.float32, device=q.device)
+
+        is_int8 = k_scales is not None
+        ks = k_scales if is_int8 else k_cache
+        vs = v_scales if is_int8 else v_cache
+        if is_int8:
+            # scale 布局 [num_blocks, block_size, n_kv_head]，与 KV 的 stride 不同，必须单独传
+            assert k_scales.shape[-2:] == k_cache.shape[1:3], "k_scales 形状应为 [blocks, block_size, n_kv]"
+            s_sb, s_ss, s_sh = k_scales.stride(0), k_scales.stride(1), k_scales.stride(2)
+        else:
+            s_sb = s_ss = s_sh = 0
+        bt = block_tables.to(torch.int32).contiguous()
+        sl = seq_lens.to(torch.int32).contiguous()
+
+        _flash_decode_split_kernel[(n_seq, n_head, num_splits)](
+            q.contiguous(), k_cache, v_cache, bt, sl,
+            ks, vs,
+            part_acc, part_m, part_l,
+            q.stride(0), q.stride(1),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            bt.stride(0), bt.stride(1),
+            part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
+            s_sb, s_ss, s_sh,
+            n_rep,
+            sm_scale,
+            blocks_per_split,
+            IS_INT8=is_int8,
+            BLOCK_SIZE=block_size,
+            BLOCK_D=head_dim,
+        )
+
+        # 第二段：合并各 split（online softmax 的第二次归约）
+        m_max = part_m.max(dim=-1, keepdim=True).values              # [N, H, 1]
+        finite = torch.isfinite(m_max)
+        w = torch.exp(part_m - m_max)
+        w = torch.where(finite, w, torch.zeros_like(w))              # 全空的安全处理
+        acc = (part_acc * w[..., None]).sum(dim=-2)
+        denom = (part_l * w).sum(dim=-1, keepdim=True).clamp(min=1e-20)
+        return (acc / denom).to(q.dtype)
+
+    # ---- torch 回退：gather 出每条 sequence 的 KV，再走普通 attention ----
+    outs = []
+    for i in range(n_seq):
+        bt_i = block_tables[i].tolist()
+        n_blocks = (int(seq_lens[i]) + block_size - 1) // block_size
+        blocks = bt_i[:n_blocks]
+        k_i = k_cache[blocks].reshape(-1, k_cache.shape[2], k_cache.shape[3])
+        v_i = v_cache[blocks].reshape(-1, v_cache.shape[2], v_cache.shape[3])
+        k_i = k_i[: int(seq_lens[i])]
+        v_i = v_i[: int(seq_lens[i])]
+        if k_scales is not None:
+            ks_i = k_scales[blocks].reshape(-1, k_scales.shape[2])[: int(seq_lens[i])]
+            vs_i = v_scales[blocks].reshape(-1, v_scales.shape[2])[: int(seq_lens[i])]
+            k_i = (k_i.float() * ks_i[:, :, None]).to(q.dtype)
+            v_i = (v_i.float() * vs_i[:, :, None]).to(q.dtype)
+        # [seq, n_kv, d] -> [n_head, seq, d]
+        k_i = k_i.transpose(0, 1)
+        v_i = v_i.transpose(0, 1)
+        if n_rep > 1:
+            k_i = k_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, k_i.shape[-2], k_i.shape[-1])
+            v_i = v_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, v_i.shape[-2], v_i.shape[-1])
+        scores = torch.matmul(q[i].float(), k_i.float().transpose(1, 2)) * sm_scale
+        probs = torch.softmax(scores, dim=-1)
+        outs.append(torch.matmul(probs.to(q.dtype), v_i))
+    return torch.stack(outs, dim=0)
