@@ -75,6 +75,16 @@ def main() -> None:
         else:
             fp16_tensors[name] = t.cpu()
 
+    # safetensors 不允许两个 key 共享同一块内存（Qwen2.5 的 embed_tokens 与 lm_head
+    # 权重是绑定的），这里给共享的张量做一份 clone。
+    seen_ptrs: set[int] = set()
+    for name, t in list(fp16_tensors.items()):
+        ptr = t.untyped_storage().data_ptr()
+        if ptr in seen_ptrs:
+            fp16_tensors[name] = t.clone()
+        else:
+            seen_ptrs.add(ptr)
+
     all_tensors = {**quant_tensors, **fp16_tensors}
     save_file(all_tensors, str(out_dir / "w4a16.safetensors"))
 
