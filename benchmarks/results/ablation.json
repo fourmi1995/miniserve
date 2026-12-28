@@ -1,0 +1,24 @@
+{
+  "model": "/root/models/Qwen2.5-1.5B-Instruct",
+  "batch": 8,
+  "max_new_tokens": 32,
+  "num_prompts": 20,
+  "rows": [
+    {
+      "config": "all_torch",
+      "enabled": "baseline (torch fallback)",
+      "ttft_ms": 432.67,
+      "tpot_ms": 173.46,
+      "e2e_ms": 5809.93,
+      "throughput_tok_s": 44.06
+    },
+    {
+      "config": "all_triton",
+      "enabled": "all Triton kernels on",
+      "ttft_ms": 429.99,
+      "tpot_ms": 39.11,
+      "e2e_ms": 1642.34,
+      "throughput_tok_s": 155.78
+    }
+  ]
+}

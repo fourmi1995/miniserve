@@ -374,6 +374,212 @@ KV/token = 2 × 28 层 × 2 KV 头 × 128 head_dim × 2B = 28 KiB。16 token 一
 
 ---
 
+## Phase 3：Continuous Batching
+
+### 三个机制
+
+**1. token budget 与 chunked prefill**
+
+每个 step 有一个 token 预算（`max_num_batched_tokens=2048`）。decode 每条只花 1 个 token，
+剩下的预算用来收 prefill。长 prompt 通过 `prefill_chunk_size=512` 切成多块跨 step 喂，
+`num_computed_tokens` 记录「喂到哪了」。
+
+为什么必须分块：一个 2000 token 的 prefill 一次算完要几十 ms，如果把同 step 里正在
+decode 的请求全堵住，TPOT 会从 30ms 抖到 100ms+，P99 彻底没法看。分块后每个 step
+的 prefill 只占预算的一部分，decode 的节奏不被打断。
+
+**2. 抢占（recompute）**
+
+`BlockAllocator.allocate()` 满时抛 `RuntimeError` —— Phase 3 在 `Scheduler.schedule()`
+里先检查 `_fits(seq, num_tokens_after)`，不够就抢占。
+
+实现的是 **recompute** 而不是 swap：释放块、`num_computed_tokens` 归零、退回 waiting。
+因为 `token_ids = prompt_ids + output_ids` 是统一视图，重新 prefill 会自动把已生成的
+token 一起再算一遍，结果与不抢占完全一致（测试 `test_preemption_keeps_correctness` 守着）。
+
+swap（把块换到 CPU 内存）没有做 —— 需要额外的 pinned memory 与拷贝 kernel，
+在 3080Ti 单卡上 recompute 更简单，代价是浪费一些算力；写进「已知不足」。
+
+**3. 变长批（packed）前向**
+
+`forward_packed(input_ids, positions, cu_seqlens, caches, last_indices)`：
+
+```
+所有 token 拼成 1D [T]：
+  - embedding / RMSNorm / 线性层 / RoPE 一次算完（这才是 batching 的收益）
+  - attention 按 sequence 循环：cu_seqlens 给出每条 seq 的 [s, e) 区间，
+    各自用块表写自己的 KV、各自算 attention
+  - lm_head 只对 last_indices 的 N 个位置算（省掉 prefill 中间位置的巨型 logits）
+```
+
+`last_indices` 的设计很关键：prefill 一条 500 token 的 prompt 只需要最后一个位置的
+logits，如果全算 lm_head，`[500, vocab=151936]` 就是 150MB 的中间张量。只算 N 个位置 →N 行。
+
+### 调度顺序：先 decode，后 prefill
+
+`Scheduler.schedule()` 分三段：
+1. running 的 decode（每条 1 token），块不够时先抢占
+2. running 里还没喂完 prompt 的（续 chunk）
+3. waiting 的新请求（按 chunk 收）
+
+同一个 step 里混着 decode 与 prefill 是 continuous batching 的核心 ——
+正是「continuous」这个词的意思：不等一批全部跑完，每个 step 都重新组批。
+
+### 吞吐实测（3080Ti，1.5B fp16，20 prompt，32 new token，最终版：向量化写 + flash-decoding）
+
+| 并发 | TTFT | TPOT | 吞吐 |
+|---|---|---|---|
+| 1 | 67.0 ms | 35.2 ms | 27.4 tok/s |
+| 4 | 214.7 ms | 36.9 ms | 93.4 tok/s |
+| 8 | 399.2 ms | 36.7 ms | 144.3 tok/s |
+| 16 | 830.6 ms | 37.6 ms | 193.0 tok/s |
+
+对比 Phase 1 串行 36.3 tok/s → **5.3×**（16 并发 193.0 tok/s）。
+
+**怎么读这组数**：
+
+- **并发越高收益越大**：TPOT 在 1~16 并发之间几乎不变（35~38ms），说明 batched decode
+  的每 token 成本被摊薄了。单并发下 cb 引擎反而比 Phase 1 串行慢（27.4 vs 36.3 tok/s），
+  因为走了 paged + scheduler + kernel 路径，固定开销更高 —— 这正好说明
+  continuous batching 的价值来自多并发摊薄，而不是单请求变快。
+- **TTFT 随并发线性增长**（67 → 831ms）：同一步里要 prefill 更多 prompt，属于预期。
+- **TPOT 仍略高于 Phase 1 串行（36ms vs 27ms）**：flash-decoding 是 split-KV + 归约，
+  多了一段 `part_*` 张量写回与 torch 侧合并；prefill 的 attention 仍是 torch 循环；
+  还有每步重建 `cu_seqlens`/`block_table` 的 Python 开销。这些属于「还没磨到最优」，
+  不是 continuous batching 本身更慢。
+
+**优化前后对比**（同一组 batch，只改代码）：
+
+| 版本 | batch=8 TPOT | batch=16 TPOT | batch=16 吞吐 |
+|---|---|---|---|
+| 向量化写之前（torch attention + 逐层 write） | 49.6 ms | 63.4 ms | 145.3 tok/s |
+| 向量化写之后（flash-decoding decode 路径） | 36.7 ms | 37.6 ms | 193.0 tok/s |
+
+也就是说批量越大、优化收益越明显（b16 吞吐 +33%，TPOT −41%）。
+
+---
+
+## Phase 4：Triton 算子
+
+`miniserve/model/ops.py`，四个算子 + 等价的 torch 回退：
+
+| 算子 | 做法 | 消融 |
+|---|---|---|
+| `rms_norm` | fp32 算方差，可选 fused residual（`x + residual` 与归一化一个 kernel） | 列入 all_triton 消融 |
+| `silu_mul` | `silu(g)*u` 一个 kernel，省一个中间张量 | 同上 |
+| `apply_rope` | half 旋转，一个 kernel 处理整批 | 同上 |
+| `paged_flash_decode` | **split-KV flash decoding**，kernel 内按 `block_table` 读分页 KV，online softmax，各 split 归约 | 核心优化 |
+
+### flash-decoding 的设计要点
+
+1. **不再 materialize**：Phase 2 的 `SequenceKVCache.materialize()` 每层每步都要把整段 KV
+   gather 出来（O(seq) 拷贝）。flash-decoding 直接在 kernel 里按 `block_table` 读块，
+   拷贝没有了。
+2. **split-KV**：decode 时 q 只有 1 个 token，整段 KV 的注意力是一次大矩阵向量乘。
+   按 KV 的 block 维度切成 `n_splits` 份并行（每份算局部 `max/sum/acc`），
+   第二段用 online softmax 合并（`m_max`、`exp(m - m_max)`、加权求和）。这是 vLLM
+   FlashInfer 的核心策略。
+3. **fp32 累加**：沿用 Phase 1 的教训，qk^T、softmax、acc 全在 fp32。
+   Qwen2.5-1.5B fp16 的 q/k absmax 可达 100/300，fp16 会溢出成 inf → 整个 NaN。
+4. **块表与长度在层循环外一次建好**：`block_table` 和 `seq_lens` 是变长数据，
+   如果 28 层每层都 `torch.tensor(list)` 搬到 GPU，就是 28 次 host→device 同步 ——
+   把 kernel 的收益吃掉。所以预先建好。
+5. **decode 的 KV 写入向量化**：`write()` 原本是「每条 seq 每层一次 `copy_`」，
+   并发 16、28 层 = 448 次 launch。改成一次向量化索引 `pool.keys[layer, write_block,
+   write_slot] = k`（所有 seq 的 (block, slot) 一次写完）。
+
+### 消融数据（3080Ti，batch=8）
+
+| 配置 | TTFT | TPOT | 吞吐 |
+|---|---|---|---|
+| `all_torch`（关全部 Triton，走 materialize + torch attention） | — | 173.5 ms | 44.1 tok/s |
+| `all_triton`（全开，走 flash-decoding 路径） | 430.0 ms | 39.1 ms | 155.8 tok/s |
+
+**TPOT 快了 4.4×，吞吐 3.5×**。注意这组对比同时变了「算子」与「attention 路径」
+（开 Triton 时走 flash，关时走 materialize），所以它是「整个 Phase 4」的总体收益，
+不是单个 kernel 的消融。**单个 kernel 的消融**：`tests/test_ops.py` 的 6 个测试
+逐个与 torch 比数值；性能上要用 `bench_ablation.py` 分别开关各算子，目前仅有总开关。
+
+### 踩过的坑（Phase 4，都已修）
+
+- **kernel 假设输入连续**：`ops.rms_norm` 的 kernel 里按 `row * stride` 寻址，3D 输入
+  `[b, q_len, hidden]` 需要先 `view(-1, n)`；`ops.silu_mul` 的输入来自 `chunk(2, -1)`
+  是**非连续切片**（行 stride 是 2 倍），kernel 按 1D 寻址会算错 → 统一 `contiguous()`。
+  这个 bug 的表现是 `RuntimeError: Triton Error [CUDA]: an illegal memory access` 或
+  输出乱码（重复 token）。
+- **`PART_ACC`（4 维）与 `PART_M/PART_L`（3 维）stride 混用**：`acc_off` 与 `ml_off`
+  分开计算。单 token 且 1 个 split 时恰好都为 0，所以看起来正常 —— 是多序列才暴露。
+- **torch 回退路径与 kernel 语义不一致**：回退在 fp16 下做 `softmax` 与累加，
+  kernel 在 fp32，diff 0.6~3.0。改成回退也走 fp32。
+- **`ops.apply_rope` 的 cos/sin 形状**：`[T, 1, hd]` 的 `unsqueeze(1)` 要与 `[T, n_head, hd]`
+  广播；回退与 kernel 的 half 旋转符号要一致（`x1*c - x2*s, x2*c + x1*s`）。
+
+### 已知不足（Phase 4 结束时）
+
+- **flash-decoding 只覆盖「纯 decode」**（每条 seq 这 step 只喂 1 token）；
+  prefill 与 chunked prefill 仍走 torch attention + materialize。
+- **attention 仍是「逐 sequence 循环」在做 flash**？不是 —— `paged_flash_decode` 一次调用
+  覆盖所有 seq/head/split，但 `forward_packed` 里 prefill 的 attention 循环还在。
+- **没有 CUDA Graph**：每个 step 的 Python 侧开销（构建 cu_seqlens / block_table /
+  调度）仍占一部分 TPOT。这是下一步最直接的优化。
+- **split 数固定 8**：没有根据 seq_len 自适应；短序列切太细反而有开销。
+- **RMSNorm 的 fused residual 版本还没接进模型**（`ops.rms_norm` 支持 residual 参数，
+  但模型里仍分开调用）。接上能再省一点。
+
+---
+
+## Phase 5：W4A16 量化
+
+### 格式
+
+对称 int4，group_size=128，沿 K 维连续打包进 int32（8 个 int4 / int32）。
+
+```
+qweight  [out_features, in_features // 8]    int32
+scales   [out_features, in_features // 128]  fp16
+```
+
+### 反量化 GEMM 的核心约束
+
+**反量化必须融进 GEMM 的 K 维**，不能先反量化成 fp16 权重再 `tl.dot` ——
+那样等于把权重又放大 4 倍写回显存，「权重 2B → 0.5B」的带宽收益全丢。
+Triton `tl.dot` 要 fp16，所以 kernel 内：解包 int4 → 乘 scale（fp32）→ 转 fp16 → `tl.dot`。
+
+### 精度与速度的实测（3080Ti，1.5B）
+
+| 项 | fp16 | W4A16 |
+|---|---|---|
+| 权重张量总量 | 3.09 GB | 1.61 GB |
+| load 后 peak alloc | 3796 MB | 1964 MB（**−48%**） |
+| load 耗时 | 1.64 s | 0.57 s |
+| perplexity（固定中文文本） | 30.19 | 37.35（**+23.7%**） |
+| 8×32 贪心一致 | — | 0/8 序列，40/256 token |
+| 吞吐（batch=8，同 prompt 集） | 167.95 tok/s | 150.16 tok/s |
+
+**诚实归因**：
+
+1. **量化 GEMM 本身精确**：`w4a16_linear` 与 `dequantize→F.linear` 的 maxdiff 0.0。
+2. **精度损失大（+23.7% ppl）是 naive RTN 对称 int4 的极限**：每层权重相对误差约 12.5%；
+   group_size 降到 64/32 也只到 +22.8% / +17.6%；把 o_proj/down_proj 留 fp16 能到 +12.3%。
+   真正的 GPTQ/AWQ 用校准数据做误差补偿（Hessian、逐层重建）才能压到个位数。
+3. **速度没有变快**（150 vs 168 tok/s）：1.5B 的 batch=8 decode 尚未完全带宽受限，
+   kernel launch + attention fp32 物化占比更大；量化 kernel 每次还要多做解包+乘 scale。
+   要看到量化提速需要更深的 batch / 更长 context，或先上 CUDA Graph。
+4. **显存降了 48% 而不是 75%**：`embed_tokens` + `lm_head`（vocab 151936×1536）
+   是 fp16、未量化，占 890 MB；量化层只有 644 MB。
+
+### 已知不足（Phase 5 结束时）
+
+- **只有 naive RTN**：没有 GPTQ 校准、没有非对称（zero-point）、没有 per-group
+  min-max 之外的补偿。
+- **没有做 int8 KV cache**（计划里的第二项）。
+- **`lm_head` / `embed_tokens` 未量化**：如果连它们一起量化，权重能到 ~1.0 GB。
+- **量化 kernel 的 BLOCK 是写死的（16×16×32）**：没有 autotune，可能不是最优。
+- **perplexity 评测文本仅 169 字符**：绝对值意义有限，只能做相对比较。应该换更长的语料
+  （如 wikitext / c4），但本环境外网受限。
+
+---
+
 ## 测试矩阵
 
 `tests/test_paged_kv.py`（Phase 2，12 个用例）：

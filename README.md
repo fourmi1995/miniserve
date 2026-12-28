@@ -16,9 +16,9 @@
 | Phase 0 | 固定 prompt 集 + 统一计分板（TTFT / TPOT / 吞吐 / 显存） | 已完成（GPU 基线已采集） |
 | Phase 1 | 手写 Qwen2 decoder + 最简串行引擎，greedy 逐 token 对齐 HF | 已完成（GPU 验证通过） |
 | Phase 2 | Paged KV Cache（block allocator + 块表） | 已完成（GPU 验证 + 显存实验） |
-| Phase 3 | continuous batching / chunked prefill / 抢占 | 规划中 |
-| Phase 4 | Triton kernel：RMSNorm、融合 RoPE/SwiGLU、split-KV flash decoding、CUDA Graph | 规划中 |
-| Phase 5 | W4A16 量化、int8 KV、prefix cache（可选） | 规划中 |
+| Phase 3 | continuous batching / chunked prefill / 抢占 | 已完成（GPU 验证 + 吞吐对照） |
+| Phase 4 | Triton kernel：RMSNorm、融合 RoPE/SwiGLU、split-KV flash decoding | 已完成（GPU 验证 + 消融） |
+| Phase 5 | W4A16 权重量化（+ int8 KV 规划中） | 已完成（GPU 验证 + 精度评估） |
 | Phase 6 | FastAPI SSE 服务、三方对照（MiniServe / HF / vLLM）、README 与实测数据 | 规划中 |
 
 **已验证**（RTX 3080Ti，Qwen2.5-1.5B-Instruct，fp16）：
@@ -88,6 +88,75 @@ Qwen2.5-1.5B fp16，block_size=16，max_model_len=4096。
 按 naive 的 0.875 GiB / 8 请求算，12GB 扣掉 3.3GB 权重后只够 7~8 条；
 按 paged 的 0.014 GiB / 8 请求算，同样的显存可以放到几百条，**瓶颈从显存变成算力**。
 
+## Continuous batching 与 Triton kernel（Phase 3 / 4）
+
+**Phase 3（continuous batching）**：`Sequence` 状态机 + `Scheduler`（token budget、
+chunked prefill、recompute 抢占）+ `forward_packed` 变长批前向。
+GPU 上 42 个测试全绿（含并发下每个请求与 HF 单请求逐 token 一致）。
+
+| 并发 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | peak alloc (MB) |
+|---|---|---|---|---|
+| 1 | 67.0 | 35.2 | 27.4 | 3634 |
+| 4 | 214.7 | 36.9 | 93.4 | 3645 |
+| 8 | 399.2 | 36.7 | 144.3 | 3654 |
+| 16 | 830.6 | 37.6 | 193.0 | 3677 |
+
+**吞吐从串行 36.3 tok/s 提升到 193.0 tok/s（5.3×）**，显存只增加 ~250MB。
+TPOT 在 1~16 并发之间几乎不动（35~38ms），说明 batched decode 的成本被摊薄了；
+单并发下 cb 引擎（27.4 tok/s）反而慢于 Phase 1 串行，固定开销更高，这是预期。
+（这是向量化 KV 写入 + flash-decoding 接入之后的最终值；优化前 batch=16 只有 145.3 tok/s / TPOT 63.4ms。）
+
+**Phase 4（Triton）**：`miniserve/model/ops.py` 四个算子 —— RMSNorm（含残差融合）、
+融合 SwiGLU、融合 RoPE、**split-KV flash-decoding**（在 kernel 内按 `block_table`
+读分页 KV，不再 `materialize()`）。每个算子都有等价的 torch 回退实现，
+`ops.set_triton(False)` 可一键关掉用于消融；`ops` 测试在 GPU 上 6/6 通过
+（flash-decode 与 int8-KV 版本 diff 0.0）。
+
+decode 路径接入了 flash-decoding：`use_flash = 所有 seq 都是 1 token && paged KV &&
+Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索引写入、
+块表与长度在层循环外一次建好，避免 28 层重复 host→device 同步。
+
+**踩过的坑（Phase 4，已修）**：
+- `ops.rms_norm` / `ops.silu_mul` 的 kernel 假设输入连续，3D 输入与 `chunk()` 得到的
+  非连续切片会算错地址（表现为 illegal memory access / 结果乱码）→ 统一先 `contiguous()`。
+- flash-decode 的 `PART_ACC`（4 维）与 `PART_M/PART_L`（3 维）stride 混用 → 分开传。
+- flash-decode 的 torch 回退路径在 fp16 下做 softmax 与 kernel（fp32）不一致 → 都统一 fp32。
+
+## W4A16 权重量化（Phase 5）
+
+`miniserve/quant/`：`quantize_w4a16`（对称 int4，group_size=128，8 个 int4 打进 1 个 int32）、
+`w4a16_linear`（Triton kernel 内解包 + 乘 scale + `tl.dot`，不预反量化成 fp16 权重）、
+离线脚本 `scripts/quantize_w4a16.py`、加载器 `model/quant_loader.py`。
+
+| 项 | fp16 | W4A16 |
+|---|---|---|
+| 权重张量总量 | 3.09 GB | 1.61 GB |
+| 其中量化层 | — | qweight+scales 644 MB（112 层） |
+| 显存 peak alloc（加载 + 评测） | 3796 MB | 1964 MB（**−48%**） |
+| load 耗时 | 1.64 s | 0.57 s |
+| perplexity（固定中文文本） | 30.19 | 37.35（**+23.7%**） |
+| 8×32 tok 贪心一致 | — | 0/8 序列、40/256 token |
+| 吞吐（batch=8 并发） | 167.95 tok/s | 150.16 tok/s |
+
+**诚实结论（写在 README 里，不粉饰）**：
+
+- 量化 GEMM 本身**完全正确**（`w4a16_linear` vs `dequantize→F.linear` diff 0.0）。
+- 但 **naive RTN 对称 int4 在这个模型上精度损失很大**：每层权重相对误差约 12.5%，
+  28 层累积后 logits 余弦相似度 0.952，perplexity +23.7%，贪心输出几乎全变。
+  把 group_size 降到 64/32 仍为 +22.8% / +17.6%；把 o_proj/down_proj 保留 fp16 能降到 +12.3%。
+  → 这不是实现 bug，而是 **4bit 对称 RTN（无零点、无 Hessian 校准）的精度极限**，
+  真正的 GPTQ/AWQ 用校准数据做误差补偿才能把损失压到个位数百分比。
+- **速度没有变快（150.2 vs 168.0 tok/s）**：1.5B 的 batch=8 decode 在这个实现里
+  还没跑到「纯权重带宽受限」——kernel launch 与 attention 的 fp32 物化占比更大；
+  量化 kernel 每次还要多做一次解包 + 乘 scale，所以略慢。要看到量化提速，
+  需要更深的 batch / 更长的 context，或先做 CUDA Graph 把 launch 开销压掉。
+- **显存没有降那么多**：`embed_tokens` + `lm_head`（Qwen2.5-1.5B 的 vocab 151936×1536）
+  是 fp16、没量化，占 890 MB；量化层只有 644 MB。如果连这两层也量化，
+  总权重才能到 ~1.0 GB。
+
+→ **下一步如果要把量化故事讲完**：换 GPTQ 式校准（Hessian / 逐层重建），或改成
+per-group 非对称（带 zero-point），这两条都在 `docs/plan.md` 的可选项里。
+
 ## Non-goals
 
 - 不做训练、分布式、多卡通信、MoE。
@@ -100,24 +169,45 @@ Qwen2.5-1.5B fp16，block_size=16，max_model_len=4096。
 ```
 miniserve/
 ├── miniserve/
-│   ├── config.py          # ModelConfig / CacheConfig / SchedulerConfig / EngineConfig
+│   ├── config.py              # ModelConfig / CacheConfig / SchedulerConfig / EngineConfig
+│   ├── sampling.py            # greedy / temperature / top-k / top-p
 │   ├── model/
-│   │   ├── loader.py      # safetensors 权重加载 + QKV / gate_up 融合重排
-│   │   └── qwen2.py       # 手写 Qwen2 decoder（RMSNorm / RoPE / GQA / SwiGLU）+ SimpleKVCache
-│   ├── engine/engine.py   # Phase 1 最简串行引擎（prefill -> decode loop）
-│   └── sampling.py        # greedy / temperature / top-k / top-p
+│   │   ├── loader.py          # safetensors 权重加载 + QKV / gate_up 融合重排
+│   │   ├── qwen2.py           # 手写 Qwen2 decoder + forward_packed（prefill/decode 混批）
+│   │   ├── ops.py             # Phase 4 Triton 算子（rms_norm / silu_mul / rope / flash decode）+ torch 回退
+│   │   └── quant_loader.py    # 自动识别 fp16 / w4a16 权重目录
+│   ├── cache/
+│   │   ├── block_allocator.py # 块分配器
+│   │   └── kv_cache.py        # PagedKVCache 池 + SequenceKVCache 视图
+│   ├── engine/
+│   │   ├── serial.py          # Phase 1 串行引擎（SimpleKVCache 对照基线）
+│   │   ├── sequence.py        # Sequence 状态机（统一 token 视图 + recompute）
+│   │   ├── scheduler.py       # token budget / chunked prefill / 抢占
+│   │   ├── outputs.py         # GenerationOutput / StepResult
+│   │   └── engine.py          # Phase 3 continuous batching LLMEngine
+│   └── quant/
+│       ├── w4a16.py           # 量化打包/解包/反量化
+│       └── kernel.py          # Triton 反量化 GEMM（w4a16_linear）
+├── scripts/
+│   └── quantize_w4a16.py      # 离线量化脚本：生成 w4a16.safetensors + meta
 ├── benchmarks/
-│   ├── workload.py        # 固定 20 条中文 prompt，短/中/长三层
-│   └── bench_engine.py    # 统一计分板：hf / miniserve 两个后端产出同构 JSON
+│   ├── workload.py            # 固定 20 条中文 prompt，短/中/长三层
+│   ├── bench_engine.py        # 统一计分板：hf / miniserve / miniserve-cb
+│   ├── bench_kv_memory.py     # naive vs paged 的 KV 显存实测
+│   ├── bench_ablation.py      # Triton 总开关消融
+│   └── bench_quant.py         # fp16 vs w4a16（ppl / 一致率 / 显存 / 吞吐，需分进程）
 ├── tests/
-│   └── test_correctness.py# 与 HF 的逐 logits / 逐 token 对齐回归测试
+│   ├── test_correctness.py    # 与 HF 的逐 logits / 逐 token 对齐
+│   ├── test_paged_kv.py       # 分页 KV cache（12 用例）
+│   ├── test_continuous_batching.py  # 调度 / 抢占 / 混批（14 用例）
+│   ├── test_ops.py            # Triton 算子数值对齐（6 用例，需 GPU）
+│   └── test_quant.py          # 量化打包 / 精度 / Triton GEMM（6 用例）
 └── docs/
-    ├── plan.md            # 完整项目计划
-    └── design.md          # Phase 0/1 设计取舍、口径与已知不足
+    ├── plan.md                # 完整项目计划
+    └── design.md              # 各阶段设计取舍、踩坑与已知不足
 ```
 
-后面阶段会新增 `miniserve/cache/`、`miniserve/engine/scheduler.py`、`miniserve/model/ops.py`、
-`miniserve/quant/`、`miniserve/server/`。
+Phase 6 会新增 `miniserve/server/`（FastAPI + SSE）与 `benchmarks/bench_http.py`。
 
 ## Quick start
 
@@ -135,6 +225,23 @@ python benchmarks/bench_engine.py --backend miniserve --model <Qwen2.5-1.5B-Inst
 
 `bench_engine.py` 也可以用 `--out` 指定输出文件；默认写
 `benchmarks/results/baseline_{backend}_b{batch}.json`。
+
+```bash
+# 3) continuous batching 计分板（Paged KV + 调度 + Triton）
+python benchmarks/bench_engine.py --backend miniserve-cb --model <模型路径> \
+    --batch 16 --num-gpu-blocks 512 --warmup 2 --repeats 3
+
+# 4) Triton 总开关消融 / 量化精度对照（量化必须分进程跑）
+python benchmarks/bench_ablation.py --model <模型路径>
+python scripts/quantize_w4a16.py --model <fp16 模型路径> --out <w4a16 输出目录>
+python benchmarks/bench_quant.py --tag fp16  --out benchmarks/results/quant_fp16.json
+python benchmarks/bench_quant.py --tag w4a16 --quant-dir <w4a16 输出目录> \
+    --out benchmarks/results/quant_w4a16.json
+python benchmarks/bench_quant.py --compare
+
+# 5) 全部测试（GPU 上 42 passed；纯 CPU 上 35 passed / 7 skipped）
+pytest tests/ -q
+```
 
 ## 指标定义
 
