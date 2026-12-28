@@ -83,20 +83,33 @@ if TRITON_AVAILABLE:
     def _rms_norm_triton(x: torch.Tensor, weight: torch.Tensor, eps: float,
                          residual: Optional[torch.Tensor] = None):
         n = x.shape[-1]
-        x2 = x.contiguous()
-        y = torch.empty_like(x2)
-        out_r = torch.empty_like(x2) if residual is not None else x2
-        r = residual.contiguous() if residual is not None else x2
+        # kernel 假设行是连续的（行内 stride == 1）：把任意维输入压成 2D 后按 numel//n 计行数
+        shape = x.shape
+        x2 = x.contiguous().view(-1, n)
+        y2 = torch.empty_like(x2)
+        w = weight.contiguous()
         block = triton.next_power_of_2(n)
-        _rms_norm_kernel[(x2.numel() // n,)](
-            x2, r, weight, y, out_r,
+        if residual is not None:
+            r2 = residual.contiguous().view(-1, n)
+            out_r2 = torch.empty_like(x2)
+            _rms_norm_kernel[(x2.shape[0],)](
+                x2, r2, w, y2, out_r2,
+                eps,
+                x2.stride(0), x2.stride(1),
+                n,
+                True,
+                BLOCK_N=block,
+            )
+            return y2.view(shape), out_r2.view(shape)
+        _rms_norm_kernel[(x2.shape[0],)](
+            x2, x2, w, y2, x2,
             eps,
             x2.stride(0), x2.stride(1),
             n,
-            residual is not None,
+            False,
             BLOCK_N=block,
         )
-        return (y, out_r) if residual is not None else y
+        return y2.view(shape)
 
 
 def rms_norm(
@@ -143,11 +156,16 @@ if TRITON_AVAILABLE:
         tl.store(OUT + offs, y.to(OUT.dtype.element_ty), mask=mask)
 
     def _silu_mul_triton(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        out = torch.empty_like(gate)
-        n = gate.numel()
+        # chunk(2, dim=-1) 出来的切片是非连续的（行 stride 是 2 倍），
+        # kernel 按连续一维寻址，必须先 contiguous 再算。
+        shape = gate.shape
+        g = gate.contiguous()
+        u = up.contiguous()
+        out = torch.empty_like(g)
+        n = g.numel()
         block = 1024
-        _silu_mul_kernel[(triton.cdiv(n, block),)](gate, up, out, n, BLOCK=block)
-        return out
+        _silu_mul_kernel[(triton.cdiv(n, block),)](g, u, out, n, BLOCK=block)
+        return out.view(shape)
 
 
 def silu_mul(gate: torch.Tensor, up: torch.Tensor, use_triton: Optional[bool] = None) -> torch.Tensor:
