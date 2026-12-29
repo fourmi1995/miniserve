@@ -7,18 +7,26 @@
     {
       "config": "all_torch",
       "enabled": "baseline (torch fallback)",
-      "ttft_ms": 425.01,
-      "tpot_ms": 173.18,
-      "e2e_ms": 5793.63,
-      "throughput_tok_s": 44.18
+      "ttft_ms": 415.79,
+      "tpot_ms": 175.44,
+      "e2e_ms": 5854.41,
+      "throughput_tok_s": 43.72
     },
     {
-      "config": "all_triton",
-      "enabled": "all Triton kernels on",
-      "ttft_ms": 37.7,
-      "tpot_ms": 39.62,
-      "e2e_ms": 1265.85,
-      "throughput_tok_s": 202.08
+      "config": "all_triton_eager",
+      "enabled": "all Triton kernels on, CUDA Graph off",
+      "ttft_ms": 33.93,
+      "tpot_ms": 38.61,
+      "e2e_ms": 1230.72,
+      "throughput_tok_s": 207.9
+    },
+    {
+      "config": "all_triton_graph",
+      "enabled": "all Triton + decode CUDA Graph",
+      "ttft_ms": 35.11,
+      "tpot_ms": 6.99,
+      "e2e_ms": 251.67,
+      "throughput_tok_s": 990.17
     }
   ]
 }

@@ -1,0 +1,80 @@
+{
+  "url": "http://127.0.0.1:8000",
+  "model": "miniserve",
+  "max_tokens": 32,
+  "num_requests": 32,
+  "warmup": 1,
+  "repeats": 2,
+  "rows": [
+    {
+      "concurrency": 1,
+      "num_requests": 32,
+      "num_ok": 32,
+      "num_error": 0,
+      "ttft_ms_p50": 39.03,
+      "ttft_ms_p99": 53.08,
+      "tpot_ms_p50": 36.13,
+      "tpot_ms_p99": 38.76,
+      "e2e_ms_p50": 1160.87,
+      "e2e_ms_p99": 1242.9,
+      "throughput_tok_s": 27.48,
+      "wall_s": 37.264
+    },
+    {
+      "concurrency": 4,
+      "num_requests": 32,
+      "num_ok": 32,
+      "num_error": 0,
+      "ttft_ms_p50": 75.82,
+      "ttft_ms_p99": 105.05,
+      "tpot_ms_p50": 39.62,
+      "tpot_ms_p99": 41.14,
+      "e2e_ms_p50": 1305.06,
+      "e2e_ms_p99": 1350.31,
+      "throughput_tok_s": 97.7,
+      "wall_s": 10.481
+    },
+    {
+      "concurrency": 8,
+      "num_requests": 32,
+      "num_ok": 32,
+      "num_error": 0,
+      "ttft_ms_p50": 83.47,
+      "ttft_ms_p99": 100.37,
+      "tpot_ms_p50": 40.61,
+      "tpot_ms_p99": 42.76,
+      "e2e_ms_p50": 1340.29,
+      "e2e_ms_p99": 1428.95,
+      "throughput_tok_s": 188.63,
+      "wall_s": 5.429
+    },
+    {
+      "concurrency": 16,
+      "num_requests": 32,
+      "num_ok": 32,
+      "num_error": 0,
+      "ttft_ms_p50": 122.52,
+      "ttft_ms_p99": 148.84,
+      "tpot_ms_p50": 43.62,
+      "tpot_ms_p99": 44.42,
+      "e2e_ms_p50": 1472.5,
+      "e2e_ms_p99": 1490.71,
+      "throughput_tok_s": 345.55,
+      "wall_s": 2.963
+    },
+    {
+      "concurrency": 32,
+      "num_requests": 32,
+      "num_ok": 32,
+      "num_error": 0,
+      "ttft_ms_p50": 210.06,
+      "ttft_ms_p99": 214.86,
+      "tpot_ms_p50": 44.81,
+      "tpot_ms_p99": 46.77,
+      "e2e_ms_p50": 1604.79,
+      "e2e_ms_p99": 1608.73,
+      "throughput_tok_s": 633.54,
+      "wall_s": 1.616
+    }
+  ]
+}

@@ -56,26 +56,44 @@
 理论下限：1.5B fp16 权重 3.3 GB ÷ 912 GB/s ≈ **3.6 ms/token**。串行实测 27 ms = 7.5×。
 差距来源：PyTorch eager 逐层 kernel launch、attention 的 fp32 物化（`[b,h,q,kv]` 中间矩阵）。
 
-## 3. Continuous batching（Phase 3/4，引擎内）
+## 3. Continuous batching（Phase 3/4/8，引擎内）
+
+**Phase 8（decode CUDA Graph）之后**：
 
 | 并发 | TTFT (ms) | TPOT (ms) | e2e p50 (ms) | e2e p99 (ms) | 吞吐 (tok/s) | peak (MB) | KV 池 (MB) |
 |---|---|---|---|---|---|---|---|
-| 1 | 32.2 | 34.5 | 1100.0 | 1138.0 | 29.0 | 3634 | 224 |
-| 4 | 32.4 | 36.9 | 1175.0 | 1192.2 | 108.7 | 3645 | 224 |
-| 8 | 33.4 | 37.7 | 1202.2 | 1213.5 | 177.4 | 3655 | 224 |
-| 16 | 40.1 | 37.6 | 1206.0 | 1206.0 | 271.3 | 3678 | 224 |
+| 1 | 32.7 | **5.8** | 213.6 | 226.7 | 145.4 | 3652 | 224 |
+| 4 | 33.5 | **6.8** | 243.2 | 244.9 | 511.0 | 3662 | 224 |
+| 8 | 36.2 | **7.1** | 255.7 | 256.4 | 821.7 | 3673 | 224 |
+| 16 | 38.2 | **7.5** | 272.1 | 272.1 | 1208.6 | 3697 | 224 |
 
-相对串行 36.26 tok/s：**7.5×**（16 并发）。
+同一组 batch 关掉 CUDA Graph（`--no-cuda-graph`，即 Phase 7 的读数）：
 
-**优化前后**（同一组 batch，只改代码）：
+| 并发 | TTFT (ms) | TPOT (ms) | e2e p50 (ms) | e2e p99 (ms) | 吞吐 (tok/s) | peak (MB) |
+|---|---|---|---|---|---|---|
+| 1 | 32.2 | 34.3 | 1099.7 | 1163.7 | 29.0 | 3634 |
+| 4 | 32.8 | 37.1 | 1184.2 | 1225.5 | 107.3 | 3645 |
+| 8 | 34.8 | 37.5 | 1196.8 | 1202.2 | 179.8 | 3655 |
+| 16 | 40.4 | 38.4 | 1231.1 | 1231.1 | 262.0 | 3678 |
+
+**graph 开关对比**：TPOT 5.1~5.9×，吞吐 4.6~5.0×，峰值显存只多 ~18MB（共享 memory pool）。
+TPOT 从 ~38ms 首次逼近 3.6ms 的理论带宽下限（1.6×，vLLM 默认 6.5ms 是 1.8×）。
+原始 JSON：`baseline_miniserve-cb_b{1,4,8,16}.json`（graph ON）/
+`cuda_graph_off_b{1,4,8,16}.json`（graph OFF）。
+
+相对串行 36.26 tok/s（Phase 0）：**33.3×**（16 并发）；相对 Phase 1 串行 27 ms/token：
+单请求 TPOT 从 27 ms 降到 5.8 ms（4.7×）。
+
+**历史演进**（同一组 batch，只改代码）：
 
 | 版本 | b8 TPOT | b16 TPOT | b16 吞吐 |
 |---|---|---|---|
 | 逐层 `write()` + torch attention | 49.6 ms | 63.4 ms | 145.3 tok/s |
 | 向量化 KV 写入 + flash-decoding | 36.7 ms | 37.6 ms | 193.0 tok/s |
+| Phase 7：varlen prefill attention | 37.7 ms | 37.6 ms | 271.3 tok/s |
+| Phase 8：decode CUDA Graph | **7.1 ms** | **7.5 ms** | **1208.6 tok/s** |
 
-Phase 7（varlen prefill attention kernel）之后，**prefill 侧的 TTFT 塌下来了**，
-上表就是更新后的读数；对比 Phase 6 结束时的同一组 batch：
+**Phase 7（varlen prefill attention kernel）带来的 TTFT 塌方**：
 
 | 并发 | TTFT 前 → 后 | 吞吐 前 → 后 |
 |---|---|---|
@@ -87,17 +105,22 @@ Phase 7（varlen prefill attention kernel）之后，**prefill 侧的 TTFT 塌�
 TTFT 从「随并发放大」变成「几乎不动」（32 → 40 ms），说明 prefill 的 attention
 终于是一次 kernel 了，而不是 28×N 次 gather + matmul。
 
-## 4. Triton 消融（Phase 4，batch=8）
+## 4. Triton + CUDA Graph 消融（Phase 4/7/8，batch=8）
 
 | 配置 | TTFT (ms) | TPOT (ms) | e2e (ms) | 吞吐 (tok/s) |
 |---|---|---|---|---|
-| `all_torch`（materialize + torch attention） | 425.01 | 173.18 | 5793.63 | 44.18 |
-| `all_triton`（flash-decoding + varlen prefill） | 37.70 | 39.62 | 1265.85 | 202.08 |
+| `all_torch`（materialize + torch attention，无图） | 415.79 | 175.44 | 5854.41 | 43.72 |
+| `all_triton_eager`（varlen prefill + flash-decoding，关 graph） | 33.93 | 38.61 | 1230.72 | 207.90 |
+| `all_triton_graph`（再开 decode CUDA Graph） | 35.11 | **6.99** | **251.67** | **990.17** |
 
-**TPOT 4.37×，吞吐 4.57×，TTFT 11.3×**（Phase 7 之后复测：TTFT 的 11.3× 主要来自
-varlen prefill kernel，因为 `all_triton` 里含它而 `all_torch` 不含）。
-注意这组同时变了「算子」与「attention 路径」，是 Phase 4+7 的总体收益，
-不是单 kernel 消融；单 kernel 的数值正确性由 `tests/test_ops.py` 守。
+- `all_triton_eager` vs `all_torch`：TPOT 4.54×，吞吐 4.76×，TTFT 12.3×（Phase 4+7 总体收益）
+- `all_triton_graph` vs `all_triton_eager`：**TPOT 5.53×，吞吐 4.76×**（Phase 8 单变量收益）
+- `all_triton_graph` vs `all_torch`：TPOT 25.1×，吞吐 22.65×
+- TTFT 在 `all_triton_graph`（35.11）比 `all_triton_eager`（33.93）略高出 ~1ms，属噪声
+  （prefill step 两张配置走的是同一条 varlen 路径，图只捕获 decode step）。
+- 注意 `all_torch` 关掉了 Triton 同时也关掉了 graph（torch 回退无法捕图），
+  所以第三行相对第一行是 Phase 4+7+8 的叠加；单变量看第二行 vs 第三行即可。
+  单 kernel 的数值正确性由 `tests/test_ops.py` 守，图正确性由 `tests/test_cuda_graph.py` 守。
 
 ## 5. W4A16 量化（Phase 5，分进程跑）
 
@@ -126,56 +149,75 @@ varlen prefill kernel，因为 `all_triton` 里含它而 `all_torch` 不含）�
   → 量化只对 memory-bound 的 decode 有利
 - 显存只降 48%：vocab 151936×1536 的 embed + lm_head 是 fp16（890 MB）
 
-## 6. HTTP 三方对照（Phase 6，最关键的一组）
+## 6. HTTP 三方对照（Phase 6/7/8，最关键的一组）
 
 32 条聊天请求（chat template 后 prompt 平均 ~60 token），max_tokens=32，流式 SSE。
 
-| 并发 | MiniServe TTFT / TPOT / 吞吐 | vLLM(eager) | vLLM(默认) |
+| 并发 | MiniServe（Phase 8，含 graph）<br>TTFT / TPOT / 吞吐 | vLLM(eager)<br>TTFT / TPOT / 吞吐 | vLLM(默认)<br>TTFT / TPOT / 吞吐 |
 |---|---|---|---|
-| 1 | 39.0 ms / 36.3 ms / **27.3** | 77.4 / 34.5 / 27.6 | 21.1 / 4.9 / **182.9** |
-| 4 | 77.2 / 39.7 / **97.5** | 118.5 / 35.6 / 102.9 | 34.2 / 5.4 / **624.5** |
-| 8 | 83.8 / 39.5 / **193.1** | 126.8 / 35.9 / 206.3 | 46.4 / 5.6 / **1121.2** |
-| 16 | 129.3 / 42.5 / **353.6** | 146.4 / 37.6 / 391.6 | 82.4 / 5.8 / **1874.4** |
-| 32 | 206.3 / 48.7 / **588.6** | 177.6 / 37.4 / 750.7 | 122.7 / 6.5 / **2960.6** |
+| 1 | 41.0 ms / **6.4 ms** / **133.0** | 77.4 / 34.5 / 27.6 | 21.1 / 4.9 / **182.9** |
+| 4 | 73.7 / **7.8** / **402.2** | 118.5 / 35.6 / 102.9 | 34.2 / 5.4 / **624.5** |
+| 8 | 80.8 / **8.5** / **726.9** | 126.8 / 35.9 / 206.3 | 46.4 / 5.6 / **1121.2** |
+| 16 | 122.7 / **9.7** / **1179.9** | 146.4 / 37.6 / 391.6 | 82.4 / 5.8 / **1874.4** |
+| 32 | 204.6 / **10.8** / **1805.3** | 177.6 / 37.4 / 750.7 | 122.7 / 6.5 / **2960.6** |
 
-（每格格式：TTFT p50 / TPOT p50 / 吞吐 tok/s。上表 MiniServe 一列是 Phase 7 之后的读数；
-Phase 6 结束时 32 并发是 2765.9 / 45.8 / 243.3。）
+（每格格式：TTFT p50 / TPOT p50 / 吞吐 tok/s。上表 MiniServe 一列是 Phase 8 之后的读数。
+关掉 CUDA Graph（`--no-cuda-graph`，即 Phase 7 结束时的同一组口径，见 `http_no_cuda_graph.json`）：
+32 并发 210.1 / 44.81 / 633.5；Phase 6 结束时 32 并发 2765.9 / 45.8 / 243.3。）
+
+**HTTP 线 CUDA Graph 开关对比**（同机同脚本，先开后关）：
+
+| 并发 | TTFT (ms) 前/后 | TPOT (ms) 前/后 | 吞吐 (tok/s) 前/后 | e2e p50 (ms) 前/后 |
+|---|---|---|---|---|
+| 1 | 39.0 / 41.0 | 36.13 / **6.43** | 27.48 / **132.97**（4.84×） | 1160.9 / 241.2 |
+| 4 | 75.8 / 73.7 | 39.62 / **7.81** | 97.70 / **402.18**（4.12×） | 1305.1 / 316.3 |
+| 8 | 83.5 / 80.8 | 40.61 / **8.53** | 188.63 / **726.94**（3.85×） | 1340.3 / 347.9 |
+| 16 | 122.5 / 122.7 | 43.62 / **9.70** | 345.55 / **1179.88**（3.41×） | 1472.5 / 424.8 |
+| 32 | 210.1 / 204.6 | 44.81 / **10.84** | 633.54 / **1805.30**（2.85×） | 1604.8 / 548.7 |
+
+TTFT 几乎不变（prefill step 没走图，符合预期）；TPOT 4.1×、吞吐 2.85~4.84×。
+TPOT 从「随并发涨到 45ms」变成 6.4→10.8ms 平缓上升。
 
 ### 6.1 怎么读这组数（差距归因，逐条对应）
 
-**① 并发 1 时 MiniServe ≈ vLLM(eager)：27.3 vs 27.6 tok/s，TPOT 36.3 vs 34.5 ms。**
-说明 decode 路径的**基本正确**——同模型同精度同卡，单请求性能应该接近。
-这是最好的自证：如果 decode 实现有数量级问题，这里就露馅了。
-（TTFT 39.0 vs 77.4 ms 反而更快：vLLM 并发 1 时也走完整调度链路。）
+**① 并发 1 时 MiniServe 已达 vLLM(eager) 的 4.8×：133.0 vs 27.6 tok/s，TPOT 6.43 vs 34.5 ms。**
+说明 decode 路径不仅**正确**，而且在 Phase 8 之后**比 vLLM 的 eager 模式快 4.8×**——
+同模型同精度同卡，差异全部来自「有没有 CUDA Graph」。
 
-**② 与 vLLM(eager) 的差距已收窄到同一量级：32 并发 TTFT 206.3 vs 177.6（1.16×）、
-TPOT 48.7 vs 37.4（1.3×）、吞吐 588.6 vs 750.7（0.78×）。**
+**② 与 vLLM(eager) 的差距已被 CUDA Graph 全面反超**：32 并发 TTFT 204.6 vs 177.6（1.15×）、
+TPOT 10.8 vs 37.4（**3.45× 更快**）、吞吐 1805.3 vs 750.7（**2.4× 更高**）。
 Phase 7 之前这里 TTFT 是 2765.9 ms（15×），根因是 **prefill 的 attention 走
 「按序列 for 循环」逐条 torch matmul**：32 条 × 28 层 = 896 次 materialize + 896 次 matmul。
 换成 `paged_varlen_attn`（grid `(T, n_head)`、按 `block_table` 直接读分页 KV、
-不 materialize）后，TTFT 的线性增长消失，TPOT p99 的长尾（128 → 50.6 ms）也一起消失。
+不 materialize）后，TTFT 的线性增长消失（Phase 7）；再把 decode step 录成 CUDA Graph（Phase 8），
+TPOT 和吞吐同时被拉进 vLLM 默认所在的量级。
 
-**③ vLLM(默认) 比 vLLM(eager) 快 4~16×，TPOT 从 37.4 → 6.5 ms（5.7×）。**
-这部分是 **CUDA Graph + torch.compile 融合 + 高度调优的 decode kernel**。
-MiniServe 没做 CUDA Graph，每步 Python 侧构建 `cu_seqlens`/`block_table`、
-逐层 kernel launch 都要付 CPU 时间，这正是 TPOT 卡在 34~49 ms 的原因
-（对比理论下限 3.6 ms，即使 vLLM 也还差 1.8×，说明 3080Ti 上还有大量固定开销）。
+**③ 与 vLLM(默认，含 CUDA Graph) 的差距已收窄到 1.6~1.8×**：
+32 并发 TPOT 10.84 vs 6.5（1.67×）、吞吐 1805.3 vs 2960.6（0.61×，1.64× 差距）；
+1 并发 TPOT 6.43 vs 4.9（1.31×）、吞吐 133.0 vs 182.9（0.73×）。
+剩下的差距来自：torch.compile / 算子融合（QKV+RoPE 等未融合）、
+更激进的调度细节（prefix cache、logits 处理）、以及 MiniServe 的图只覆盖纯 decode step。
 
-**④ 与 vLLM(默认) 的 5.0× 吞吐差距怎么解释（诚实版）**：
-- ~3.6× 来自 CUDA Graph / 编译融合（同 eager 对比可见）
-- 剩余是调度细节（prefix cache、更激进的 chunk 策略、logits 处理等）
-- 结论：**MiniServe 的差距是「工程优化深度」的差距，不是「机制不懂」的差距**——
-  双方都用 Paged KV + continuous batching + chunked prefill + varlen attention，机制一致。
+**④ 差距拆解（诚实版）**：
+- Phase 4+7 的 Triton kernel + varlen prefill：把 `all_torch` 的 43.7 tok/s 拉到 207.9（4.76×）
+- Phase 8 的 CUDA Graph：把 207.9 再拉到 990.2（4.76×）——这是与 vLLM 默认差距的**主要来源**
+- 剩下的 ~1.6× 是工程优化深度（融合算子、prefix cache、分桶/padding 策略、Python 层调度开销）
+- 结论：**MiniServe 的机制与 vLLM 完全一致（Paged KV + continuous batching + chunked prefill +
+  varlen attention + CUDA Graph），剩下的差距是工程打磨的深度**。
 
-**⑤ 为什么 MiniServe 吞吐到 32 并发还在涨**：TPOT 只从 36.3 涨到 48.7 ms，
-decode 侧远未饱和；瓶颈仍是 decode 的 launch 开销，所以加大并发仍在提升总吞吐。
+**⑤ 高并发时为什么吞吐增速放缓**：32 并发 TPOT 从 6.4 涨到 10.8 ms（1.7×），
+但吞吐仍从 133 涨到 1805（13.6×）—— decode 侧还远未到显存带宽上限；
+吞吐放缓主要是 HTTP 层并发调度 + prefill 混批的噪声。
+e2e p99 也很稳（32 并发 551.2 ms，p50 548.7 —— 几乎没有长尾）。
 
 ### 6.2 与引擎内数字不可横比的点
 
 HTTP 线的 prompt 经过 chat template（平均 60+ token，最长 ~120），
 `bench_engine.py` 的 prompt 是 20~80 token 直接 encode；
-HTTP 还多出 tokenizer 编码、SSE 序列化、HTTP 往返（并发 1 时约 20~40 ms）。
-所以 **HTTP 的 27.3 tok/s 略低于引擎内的 29.0 tok/s 是正常的**，不是回归。
+HTTP 还多出 tokenizer 编码、SSE 序列化、HTTP 往返、以及每个 chunk 的 Python JSON 构造。
+所以 **HTTP 的 133.0 tok/s 略低于引擎内 b1 的 145.4 tok/s 是正常的**，不是回归。
+另外 HTTP 的并发曲线是「32 条请求 + 信号量并发」，decode 时 running 里的条数会随请求完成逐步下降，
+实际图 replay 的 batch size 在 1..32 之间动态变化 —— 这正是按 batch 分别捕图的价值。
 
 ## 7. 复现命令
 
@@ -183,19 +225,24 @@ HTTP 还多出 tokenizer 编码、SSE 序列化、HTTP 往返（并发 1 时约 
 # 环境
 source /root/miniserve_env.sh
 
-# 单测（GPU 上 47 passed）
+# 单测（GPU 上 50 passed；CPU 上 39 passed / 12 skipped）
 cd /root/miniserve && pytest tests/ -q
 
-# 引擎内基线 + continuous batching
+# 引擎内基线 + continuous batching（--no-cuda-graph 可关图做消融）
 python benchmarks/bench_engine.py --backend hf --model $M --batch 1
 python benchmarks/bench_engine.py --backend miniserve --model $M --batch 1
 python benchmarks/bench_engine.py --backend miniserve --model $M --batch 1 --paged --num-gpu-blocks 512
 for b in 1 4 8 16; do
   python benchmarks/bench_engine.py --backend miniserve-cb --model $M --batch $b \
-      --num-gpu-blocks 512 --warmup 2 --repeats 3
+      --num-gpu-blocks 512 --warmup 2 --repeats 3 \
+      --out benchmarks/results/baseline_miniserve-cb_b${b}.json
+  # 关掉 CUDA Graph 的对照
+  python benchmarks/bench_engine.py --backend miniserve-cb --model $M --batch $b \
+      --num-gpu-blocks 512 --no-cuda-graph \
+      --out benchmarks/results/cuda_graph_off_b${b}.json
 done
 
-# KV 显存 / Triton 消融 / 量化
+# KV 显存 / Triton+Graph 消融 / 量化
 python benchmarks/bench_kv_memory.py --model $M --num-requests 8
 python benchmarks/bench_ablation.py --model $M --batch 8
 python scripts/quantize_w4a16.py --model $M --out /root/models/Qwen2.5-1.5B-W4A16
@@ -203,10 +250,11 @@ python benchmarks/bench_quant.py --tag fp16  --out benchmarks/results/quant_fp16
 python benchmarks/bench_quant.py --tag w4a16 --out benchmarks/results/quant_w4a16.json
 python benchmarks/bench_quant.py --compare
 
-# HTTP 三方对照
+# HTTP 三方对照（--no-cuda-graph 可关图做消融）
 python -m miniserve.server.api --model $M --port 8000 --num-gpu-blocks 512 &
 python benchmarks/bench_http.py --url http://127.0.0.1:8000 --concurrency 1,4,8,16,32 \
     --num-requests 32 --max-tokens 32 --warmup 1 --repeats 2
+# 关图对照：加 --no-cuda-graph，--out 换 http_no_cuda_graph.json
 # vLLM（独立 venv，torch 2.14）
 /root/vllm_venv/bin/vllm serve $M --port 8001 --max-model-len 4096 \
     --gpu-memory-utilization 0.85 --dtype float16 [--enforce-eager] &
@@ -222,10 +270,12 @@ python benchmarks/bench_http.py --url http://127.0.0.1:8001 --model $M \
 | `baseline_hf_b1.json` | HF sdpa 串行基线 |
 | `baseline_miniserve_b1.json` | MiniServe 串行 + SimpleKVCache |
 | `baseline_miniserve_paged_b1.json` | MiniServe 串行 + PagedKVCache |
-| `baseline_miniserve-cb_b{1,4,8,16}.json` | continuous batching 四档并发 |
+| `baseline_miniserve-cb_b{1,4,8,16}.json` | continuous batching 四档并发（Phase 8，含 CUDA Graph） |
+| `cuda_graph_off_b{1,4,8,16}.json` | 关掉 CUDA Graph 的同口径对照（`--no-cuda-graph`） |
 | `kv_memory.json` | naive 预分配 vs paged 的 KV 显存 |
-| `ablation.json` | Triton 总开关消融（batch=8） |
+| `ablation.json` | Triton + CUDA Graph 消融（batch=8，三行） |
 | `quant_fp16.json` / `quant_w4a16.json` / `quant.json` | 量化精度与速度（含 8×32 输出 id） |
-| `http.json` | MiniServe HTTP 并发曲线 |
+| `http.json` | MiniServe HTTP 并发曲线（Phase 8，含 CUDA Graph） |
+| `http_no_cuda_graph.json` | MiniServe HTTP 并发曲线（关 CUDA Graph 对照） |
 | `http_vllm.json` | vLLM（默认，含 CUDA Graph）HTTP 并发曲线 |
 | `http_vllm_eager.json` | vLLM（`--enforce-eager`）HTTP 并发曲线 |

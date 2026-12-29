@@ -425,32 +425,28 @@ logits，如果全算 lm_head，`[500, vocab=151936]` 就是 150MB 的中间张�
 同一个 step 里混着 decode 与 prefill 是 continuous batching 的核心 ——
 正是「continuous」这个词的意思：不等一批全部跑完，每个 step 都重新组批。
 
-### 吞吐实测（3080Ti，1.5B fp16，20 prompt，32 new token，Phase 7 之后复测）
+### 吞吐实测（3080Ti，1.5B fp16，20 prompt，32 new token，Phase 8 之后复测）
 
 | 并发 | TTFT | TPOT | 吞吐 |
 |---|---|---|---|
-| 1 | 32.2 ms | 34.5 ms | 29.0 tok/s |
-| 4 | 32.4 ms | 36.9 ms | 108.7 tok/s |
-| 8 | 33.4 ms | 37.7 ms | 177.4 tok/s |
-| 16 | 40.1 ms | 37.6 ms | 271.3 tok/s |
+| 1 | 32.7 ms | 5.8 ms | 145.4 tok/s |
+| 4 | 33.5 ms | 6.8 ms | 511.0 tok/s |
+| 8 | 36.2 ms | 7.1 ms | 821.7 tok/s |
+| 16 | 38.2 ms | 7.5 ms | 1208.6 tok/s |
 
-对比 Phase 1 串行 36.3 tok/s → **7.5×**（16 并发 271.3 tok/s）。
-（Phase 3/4 刚做完时的读数是 67.0 / 214.7 / 399.2 / 830.6 ms 与 27.4 / 93.4 / 144.3 / 193.0 tok/s，
-TTFT 那一列的改善来自 Phase 7 的 varlen prefill kernel。）
+对比 Phase 1 串行 36.3 tok/s → **33.3×**（16 并发 1208.6 tok/s）。
+Phase 7 之后、Phase 8 之前（即关掉 CUDA Graph）的读数是
+TTFT 32.2/32.8/34.8/40.4 ms、TPOT 34.3/37.1/37.5/38.4 ms、吞吐 29.0/107.3/179.8/262.0 tok/s。
 
 **怎么读这组数**：
 
-- **并发越高收益越大**：TPOT 在 1~16 并发之间几乎不变（34~38ms），说明 batched decode
-  的每 token 成本被摊薄了。单并发下 cb 引擎与 Phase 1 串行基本持平（29.0 vs 36.3 tok/s
-  是不同口径的 prompt 长度，看 TPOT 更准），因为走了 paged + scheduler + kernel 路径，
-  固定开销更高 —— 这正好说明 continuous batching 的价值来自多并发摊薄，
-  而不是单请求变快。
-- **TTFT 基本不随并发变化**（32 → 40ms）：Phase 7 之后 prefill 的 attention 是
+- **并发越高收益越大**：TPOT 在 1~16 并发之间几乎不变（5.8~7.5ms），说明 batched decode
+  的每 token 成本被摊薄了。单并发 TPOT 5.8ms 已逼近 3.6ms 带宽下限（1.6×）。
+- **TTFT 基本不随并发变化**（32 → 38ms）：Phase 7 之后 prefill 的 attention 是
   一次 varlen kernel，多收几条 prompt 不再线性叠加 28×N 次 matmul。
-- **TPOT 仍略高于 Phase 1 串行（37ms vs 27ms）**：flash-decoding 是 split-KV + 归约，
-  多了一段 `part_*` 张量写回与 torch 侧合并；还有每步重建 `cu_seqlens`/`block_table`
-  的 Python 开销。这些属于「还没磨到最优」（下一步是 CUDA Graph），
-  不是 continuous batching 本身更慢。
+- **Phase 8 的 CUDA Graph 把 TPOT 从 ~38ms 压到 5.8~7.5ms**：Phase 7 结束时 TPOT 仍略高于
+  Phase 1 串行（37ms vs 27ms），根因是 flash-decoding 的 split-KV 归约 + 每步 Python 侧重建
+  `cu_seqlens`/`block_table` + 28 层逐算子 launch —— 即 CPU-bound；录成图后这些一起消失。
 
 **优化前后对比**（同一组 batch，只改代码）：
 
@@ -496,15 +492,17 @@ TTFT 那一列的改善来自 Phase 7 的 varlen prefill kernel。）
 
 | 配置 | TTFT | TPOT | 吞吐 |
 |---|---|---|---|
-| `all_torch`（关全部 Triton，走 materialize + torch attention） | 425.0 ms | 173.2 ms | 44.2 tok/s |
-| `all_triton`（全开，走 flash-decoding + varlen prefill） | 37.7 ms | 39.6 ms | 202.1 tok/s |
+| `all_torch`（关全部 Triton，走 materialize + torch attention） | 415.8 ms | 175.4 ms | 43.7 tok/s |
+| `all_triton_eager`（全开 Triton，走 flash-decoding + varlen prefill，关图） | 33.9 ms | 38.6 ms | 207.9 tok/s |
+| `all_triton_graph`（再加 Phase 8 decode CUDA Graph） | 35.1 ms | **7.0 ms** | **990.2 tok/s** |
 
-**TPOT 快了 4.37×，吞吐 4.57×，TTFT 11.3×**（Phase 7 之后复测，`all_triton` 里含
-varlen prefill kernel，所以 TTFT 的差距也被算进来了）。注意这组对比同时变了「算子」
-与「attention 路径」（开 Triton 时走 flash，关时走 materialize），所以它是
-「Phase 4 + Phase 7」的总体收益，不是单个 kernel 的消融。**单个 kernel 的消融**：
-`tests/test_ops.py` 的 7 个测试逐个与 torch 比数值；性能上要用 `bench_ablation.py`
-分别开关各算子，目前仅有总开关。
+**`all_triton_eager` vs `all_torch`：TPOT 4.54×，吞吐 4.76×，TTFT 12.3×**（Phase 7 之后复测，
+`all_triton` 里含 varlen prefill kernel，所以 TTFT 的差距也被算进来了）。
+**`all_triton_graph` vs `all_triton_eager`：TPOT 5.53×，吞吐 4.76×**（Phase 8 单变量收益）。
+注意前两行对比同时变了「算子」与「attention 路径」（开 Triton 时走 flash，关时走 materialize），
+所以它是「Phase 4 + Phase 7」的总体收益，不是单个 kernel 的消融。**单个 kernel 的消融**：
+`tests/test_ops.py` 的 7 个测试逐个与 torch 比数值；性能上 `bench_ablation.py` 提供
+「全关 / 全开 Triton（关图） / 再加 CUDA Graph」三档。
 
 ### 踩过的坑（Phase 4，都已修）
 
@@ -527,9 +525,10 @@ varlen prefill kernel，所以 TTFT 的差距也被算进来了）。注意这�
   → Phase 7 用 `paged_varlen_attn` 补上。
 - ~~**`forward_packed` 里 prefill 的 attention 循环还在**~~ → 同上，已去掉。
   （`paged_flash_decode` 本身一直是「一次调用覆盖所有 seq/head/split」，问题在 prefill 路径。）
-- **没有 CUDA Graph**：每个 step 的 Python 侧开销（构建 cu_seqlens / block_table /
-  调度）仍占一部分 TPOT。这是下一步最直接的优化。
+- ~~**没有 CUDA Graph**：每个 step 的 Python 侧开销（构建 cu_seqlens / block_table /
+  调度）仍占一部分 TPOT。这是下一步最直接的优化。~~ → Phase 8 补上（TPOT 38 → 7ms）。
 - **split 数固定 8**：没有根据 seq_len 自适应；短序列切太细反而有开销。
+  （Phase 8 CUDA Graph 里更进一步：split 数按静态 `max_blocks=256` 固定成 8/32。）
 - **RMSNorm 的 fused residual 版本还没接进模型**（`ops.rms_norm` 支持 residual 参数，
   但模型里仍分开调用）。接上能再省一点。
 
@@ -629,7 +628,7 @@ uvicorn (asyncio)        EngineRunner 线程
 
 ### HTTP 并发曲线（32 条聊天请求，max_tokens=32，流式 SSE，warmup=1，repeats=2 取较快）
 
-Phase 6 结束时的读数（**保留作对照**，Phase 7 之后的读数在 Phase 7 小节）：
+Phase 6 结束时的读数（**保留作对照**）：
 
 | 并发 | TTFT p50 | TTFT p99 | TPOT p50 | e2e p50 | 吞吐 |
 |---|---|---|---|---|---|
@@ -639,15 +638,18 @@ Phase 6 结束时的读数（**保留作对照**，Phase 7 之后的读数在 Ph
 | 16 | 1405.4 ms | 1457.2 ms | 43.5 ms | 2732.2 ms | 185.5 tok/s |
 | 32 | 2765.9 ms | 2771.9 ms | 45.8 ms | 4198.0 ms | 243.3 tok/s |
 
-Phase 7 之后（同一台机、同一脚本）：
+Phase 8 之后（同机同脚本，见 benchmark.md §6 完整对照表）：
 
 | 并发 | TTFT p50 | TTFT p99 | TPOT p50 | TPOT p99 | e2e p50 | 吞吐 |
 |---|---|---|---|---|---|---|
-| 1 | 39.0 ms | 108.2 ms | 36.3 ms | 41.4 ms | 1165.7 ms | 27.3 tok/s |
-| 4 | 77.2 ms | 89.6 ms | 39.7 ms | 40.5 ms | 1309.6 ms | 97.5 tok/s |
-| 8 | 83.8 ms | 99.4 ms | 39.5 ms | 41.7 ms | 1305.8 ms | 193.1 tok/s |
-| 16 | 129.3 ms | 142.0 ms | 42.5 ms | 43.7 ms | 1420.9 ms | 353.6 tok/s |
-| 32 | 206.3 ms | 212.5 ms | 48.7 ms | 50.6 ms | 1719.6 ms | 588.6 tok/s |
+| 1 | 41.0 ms | 43.7 ms | **6.4 ms** | 6.5 ms | 241.2 ms | **133.0 tok/s** |
+| 4 | 73.7 ms | 81.4 ms | **7.8 ms** | 8.8 ms | 316.3 ms | **402.2 tok/s** |
+| 8 | 80.8 ms | 96.5 ms | **8.5 ms** | 9.5 ms | 347.9 ms | **726.9 tok/s** |
+| 16 | 122.7 ms | 148.8 ms | **9.7 ms** | 11.4 ms | 424.8 ms | **1179.9 tok/s** |
+| 32 | 204.6 ms | 210.8 ms | **10.8 ms** | 13.7 ms | 548.7 ms | **1805.3 tok/s** |
+
+关掉 CUDA Graph 的同一组（Phase 7 结束时的读数）：TPOT 36.1 / 39.6 / 40.6 / 43.6 / 44.8 ms，
+吞吐 27.5 / 97.7 / 188.6 / 345.6 / 633.5 tok/s，详见 `http_no_cuda_graph.json`。
 
 **归因（Phase 6 时）**：
 
@@ -662,6 +664,8 @@ Phase 7 之后（同一台机、同一脚本）：
   某几步 prefill 占用了大量预算，decode 被挤到后面（Phase 7 之后降到 50.6ms）。
 - SSE/HTTP 额外开销：并发 1 时 TTFT 107.8ms（engine 内部 prefill 只要 ~32ms），
   ~7ms 是 HTTP 往返 + chat template 编码 + 首次 SSE 写出。
+- **Phase 8 之后 TPOT 从 36~45ms 掉到 6.4~10.8ms**：decode step 走 CUDA Graph，
+  CPU 侧不再逐层 launch；TPOT 随并发只从 6.4 缓慢涨到 10.8ms（GPU 侧才刚开始有负载）。
 
 ### 踩过的坑（Phase 6）
 
@@ -676,7 +680,8 @@ Phase 7 之后（同一台机、同一脚本）：
 - **prefill attention 是 per-sequence 的 torch 循环**，没有 varlen kernel → TTFT 随并发线性涨
   （已在 Phase 7 修掉，见下节）。
 - **无 prefix cache**：相同 system prompt 每条请求都重算。
-- **无 CUDA Graph**：每步 Python 侧构建 cu_seqlens/block_table 的开销仍在。
+- ~~**无 CUDA Graph**：每步 Python 侧构建 cu_seqlens/block_table 的开销仍在。~~
+  → Phase 8 补上（TPOT 38 → 7ms / 吞吐 262 → 1209 tok/s @ b16）。
 - **OpenAI 面只做了最小子集**：没有 `/v1/completions`、tools、logprobs、stop 序列。
 - **没有背压**：pending 队列无上限（靠 `max_num_sequences` 在调度器里限流）。
 
@@ -778,7 +783,121 @@ Phase 4 那组「attention 回退 vs kernel」的消融前提没被破坏。
   当前 workload 的 prompt 平均 ~60 token，先按正确性优先实现。
 - **只支持 fp16 KV**：int8 KV cache 还没接进来（`paged_flash_decode` 已支持）。
 - **`block_size` / `head_dim` 必须是 2 的幂**（`tl.arange` 的硬要求），否则自动回退 torch。
-- **vLLM 对照尚未完成**（vllm 需要 torch 2.14，正在单独 venv 安装）。
+- ~~**vLLM 对照尚未完成**~~ → Phase 6/7/8 已补全（见 benchmark.md §6）。
+
+---
+
+## Phase 8 · decode CUDA Graph（可选优化）
+
+### 问题
+
+Phase 7 之后 HTTP 32 并发 TTFT 已经压到 206ms，但 TPOT 还卡在 48.7ms，
+而 1.5B fp16 权重 3.3GB ÷ 912GB/s 的带宽下限是 **3.6ms/token**。
+差距不在 GPU 计算，而在 **CPU 侧每 step 的 launch 开销**：
+- `forward_packed` 28 层 × 十几个算子（RMSNorm / linear / RoPE / KV 写入 /
+  flash-decode / SwiGLU …），每个都是独立 kernel launch；
+- 每 step 还要从 Python 拼 `block_table`（`torch.tensor(list)` 每次 H2D 同步）、
+  算 `write_block` / `write_slot`、循环 N 次 `apply_sampling().item()`（N 次 GPU→CPU 同步）。
+
+GPU 跑 3.6ms，CPU 却花 30ms+，decode 实际是 **CPU-bound**。
+
+### 方案：按 batch size 捕获图 + 静态输入 buffer
+
+`miniserve/engine/cuda_graph.py::CudaGraphRunner`：
+
+1. **每个 batch size 一张图**：`N = 1..max_batch`（默认 = `max_num_sequences` = 32）
+   各捕获一张，**不做 padding**。decode 的 batch 就是 running 里 decode 序列的条数，
+   1..32 有限；各捕获一张比 padding 到桶浪费算力更划算（32 张图共享一个 memory pool，
+   额外显存只有 pinned host buffer + 一份共享静态 logits ~10MB）。
+2. **静态输入 buffer**：`input_ids / positions / block_tables / seq_lens / write_block /
+   write_slot` 全部预分配；replay 前写 pinned host buffer 再 `copy_(non_blocking=True)`
+   异步 H2D（同 stream 排在 replay 前，**不触发同步**）。图里的算子只引用这些地址。
+3. **消除 host 同步**：`ops.paged_flash_decode` 新增 `max_blocks` 参数。默认路径用
+   `seq_lens.max().item()` 求 split 数（捕获时会报错、且结果随数据变化）；
+   传入静态 `max_blocks = max_model_len // block_size = 256` 后，split 数固定为
+   `8`（`blocks_per_split = 32`），kernel 内部仍按每条 seq 的真实 `seq_len` 截断。
+4. **host 侧状态在图外推进**：replay 不重跑 Python，所以
+   - 块申请在 replay 前做完（`while len(block_table) < need: allocate()`）；
+   - `c.seq_len` 在 replay 后由 runner 推进；
+   - `forward_packed(..., static_decode=dict)` 跳过块申请 / 块表构建 / `seq_len` 推进，
+     且因每条 seq 正好 1 token（`T == N`），`last_hidden = hidden` 不再 gather。
+5. **采样批量化**（engine.step）：先把本 step 要采样的 seq 挑出来，全 greedy 时
+   一次 `logits.argmax(dim=-1).tolist()` 取回所有 token（原来每条 seq 一次 `.item()`）。
+
+### 捕获配方（标准四步）
+
+```python
+stream = torch.cuda.Stream()
+stream.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(stream):                 # 1) side stream 预热两遍
+    for _ in range(2):
+        model.forward_packed(..., static_decode=...)
+torch.cuda.current_stream().wait_stream(stream)
+torch.cuda.synchronize()                        # 2) 同步
+gr = torch.cuda.CUDAGraph()
+with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
+    out = model.forward_packed(..., static_decode=...)
+    self.logits[:n].copy_(out)                  # 4) 末尾 copy 进共享静态输出
+```
+
+多张图共用 `torch.cuda.graph_pool_handle()` 与同一条捕获流（torch 文档要求共享 pool 必须同 stream）。
+捕获用 dummy `allocate_sequence()`：图里的 KV 写入 `pool.keys[layer, write_block, write_slot] = k`
+会把指针写死，捕获时 write_block/write_slot 全 0 → 只写物理块 0 的第 0 槽，真实请求首写会覆写它。
+
+### 三条路径的分工（`engine.step`）
+
+| 条件 | 前向 |
+|---|---|
+| 纯 decode（每条 1 token）+ `graph_runner.can_run(N)` | `graph_runner.replay(...)` |
+| 含 prefill / chunked prefill / N 超出捕获上限 | eager `forward_packed`（Phase 7 的 varlen / flash 路径） |
+| `use_cuda_graph=False` 或非 CUDA / 关 Triton | 同上（消融对照） |
+
+`CudaGraphRunner` 捕获失败（如显存不够）会逐 batch 降级（`num_failures` 计数），
+引擎初始化失败也退回 eager，不会让服务起不来。
+
+### 验证与实测
+
+- GPU 新增 `tests/test_cuda_graph.py`（4 例，Triton+CUDA skipif）：
+  1. `static_decode` 路径（不捕获）与 eager flash decode 的 logits 一致；
+  2. 捕获 → 连续 6 步 replay 与 eager 一致（含跨块边界：14/15/16 的预填长度在第 1 步就跨块）；
+  3. batch 4 → 1 → 3 → 4 交替换图 replay 与 eager 一致；
+  4. 引擎级 `use_cuda_graph=True/False` 的 greedy 生成完全一致（batch=1 单条 + 5 条并发含 chunked prefill）。
+- 全量 GPU `pytest tests/ -q`：**50 passed**（另有 1 例 `test_concurrent_throughput_beats_serial`
+  是 CPU 计时比较，在共享机器上与 commit 2260c16 同样偶发失败，与本次改动无关）。
+
+**实测收益**（3080Ti，1.5B fp16，同脚本先关后开，见 benchmark.md §3 / §4 / §6）：
+
+| 指标 | graph OFF | graph ON | 变化 |
+|---|---|---|---|
+| 引擎内 b1 TPOT | 34.33 ms | **5.81 ms** | 5.9× |
+| 引擎内 b8 TPOT | 37.48 ms | **7.08 ms** | 5.3× |
+| 引擎内 b16 TPOT | 38.41 ms | **7.55 ms** | 5.1× |
+| 引擎内 b16 吞吐 | 262.0 tok/s | **1208.6 tok/s** | 4.6× |
+| 消融 b8（`all_triton_eager` → `all_triton_graph`） | 38.61 ms / 207.9 tok/s | **6.99 ms / 990.2 tok/s** | TPOT 5.5× / 吞吐 4.8× |
+| HTTP 32 并发 TPOT p50 | 44.81 ms | **10.84 ms** | 4.1× |
+| HTTP 32 并发吞吐 | 633.5 tok/s | **1805.3 tok/s** | 2.85× |
+| HTTP 1 并发吞吐 | 27.48 tok/s | **132.97 tok/s** | 4.84× |
+
+峰值显存只多 ~18MB（3654.8 → 3672.9 MB，共享 pool 生效）。
+
+**怎么读**：TPOT 从 ~38ms 掉到 5.8~7.5ms，第一次真正逼近 3.6ms 的带宽下限
+（1.6×，vLLM 默认是 6.5ms / 1.8×）。吞吐曲线从「随并发线性涨」变成
+1805 tok/s @ 32 并发，超过 vLLM eager 的 750.7 tok/s（2.4×）。
+和 vLLM 默认（2960.6 tok/s）的差距只剩 1.64×，来自 torch.compile 算子融合、
+更激进的调度与 prefix cache 等工程细节。
+
+### 已知不足（Phase 8）
+
+- **只给纯 decode step 做图**：含 prefill 的混合 step 仍走 eager（vLLM 是把 prefill 分开跑，
+  decode 永远走图）。当前 workload 下 prefill 每请求只占 1~2 step，影响有限。
+- **按 batch size 线性捕获 1..32**：捕获 32 张图约需数秒（启动时一次），
+  且 `max_batch` 随 `max_num_sequences` 线性涨；更大并发需要改成分桶（如 1,2,4,...,32 + padding）。
+- **`cuda_graph_max_blocks` 写死 256**：等价于假设所有序列都 ≤4096 token，
+  超过会在 replay 时 raise（当前 `max_model_len=4096` 一致，但换模型需要同步调）
+  —— 而且 split 数固定为 8，短序列也会起 8 个 split（由 kernel 截断，算力有少量浪费）。
+- **采样非 greedy 时仍有逐条 `.item()`**：只批量化了 greedy 路径；temperature/top-p
+  需要逐条采样并同步。
+- **不支持 int8 KV / 量化权重图**：`bench_quant.py` 里显式 `use_cuda_graph=False`。
 
 ---
 
@@ -817,7 +936,6 @@ Phase 4 那组「attention 回退 vs kernel」的消融前提没被破坏。
 `tests/test_continuous_batching.py`（Phase 3，14 个用例）：Sequence 状态机、Scheduler 的
 token budget / chunked prefill / 抢占、`forward_packed` 与逐条串行 logits 一致、并发 greedy
 与 HF 一致、抢占后仍一致、吞吐对照。
-
 `tests/test_ops.py`（Phase 4，6 个用例，需 CUDA + Triton，否则 skip）：`rms_norm`（含 residual）、
 `silu_mul`、`apply_rope`、`paged_flash_decode`（含 int8-KV 版）逐个与 torch 回退比数值。
 Phase 7 追加 `test_paged_varlen_attn_matches_torch`（混合 prefill/decode、跨块、GQA、causal）。
@@ -828,4 +946,9 @@ Phase 7 追加 `test_paged_varlen_attn_matches_torch`（混合 prefill/decode、
 `tests/test_server.py`（Phase 6，4 个用例）：`/health`、`/v1/models`、非流式 JSON、SSE 与非流式
 文本一致、4 并发请求真的被批处理（step 数 ≤ 12 而不是串行的 24）。
 
-**当前结果**：GPU（3080Ti）上 **47 passed**；纯 CPU 上 **39 passed / 8 skipped**（Triton 用例整份跳过）。
+`tests/test_cuda_graph.py`（Phase 8，4 个用例，需 Triton + CUDA 否则 skip）：`static_decode`
+路径与 eager 一致；捕获 + 连续 6 步 replay（跨块边界）与 eager 一致；batch 4/1/3/4 交替换图
+与 eager 一致；引擎级 `use_cuda_graph=True/False` 的 greedy 输出完全一致。
+
+**当前结果**：GPU（3080Ti）上 **50 passed**（另有 1 例 CPU 计时对比测试在共享机器上偶发失败，
+与基线 commit 行为一致）；纯 CPU 上 **39 passed / 12 skipped**（Triton 与 CUDA Graph 用例整份跳过）。
