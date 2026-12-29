@@ -51,6 +51,26 @@ class LLMEngine:
         )
         self.scheduler = Scheduler(config.scheduler, self.kv_pool)
         self._next_seq_id = 0
+        # Phase 8：decode step 的 CUDA Graph。仅在 CUDA + 开 Triton 时启用
+        #（paged_flash_decode 需要 Triton kernel；图里不能有 .item() 同步）。
+        self.graph_runner = None
+        if config.use_cuda_graph and self.device.type == "cuda":
+            from ..model import ops
+            from .cuda_graph import CudaGraphRunner
+
+            if ops.triton_enabled():
+                max_batch = config.cuda_graph_max_batch or config.scheduler.max_num_sequences
+                max_blocks = config.cuda_graph_max_blocks or max(
+                    1, config.scheduler.max_model_len // config.cache.block_size
+                )
+                try:
+                    self.graph_runner = CudaGraphRunner(
+                        model, self.kv_pool, max_batch=max_batch, max_blocks=max_blocks
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # 捕获失败（例如显存不够）不能让引擎起不来：直接退回 eager
+                    print(f"[engine] CUDA Graph 初始化失败，退回 eager: {exc!r}")
+                    self.graph_runner = None
 
     @classmethod
     def from_weights(cls, config: EngineConfig, weights: dict,
@@ -131,37 +151,67 @@ class LLMEngine:
             caches.append(seq.kv)
         step.num_new_tokens = [cu_seqlens[i + 1] - cu_seqlens[i] for i in range(len(step.seqs))]
 
-        ids = torch.tensor(input_ids, dtype=torch.long, device=self.device)
-        pos = torch.tensor(positions, dtype=torch.long, device=self.device)
-
-        # 2) 一次变长前向
-        logits = self.model.forward_packed(ids, pos, cu_seqlens, caches, last_indices)
-
-        # 3) 采样 + 状态推进
-        now = time.perf_counter()
-        r = StepResult(
-            num_seqs=len(step.seqs), num_tokens=int(ids.numel()), num_preempted=len(step.preempted)
+        # 2) 前向：纯 decode（每条 1 token）且 batch 已捕获 → CUDA Graph replay，
+        #    否则走原来的 eager packed 前向（含 prefill / chunked / 超出捕获上限）。
+        n_seqs = len(step.seqs)
+        n_tokens = cu_seqlens[-1]
+        use_graph = (
+            self.graph_runner is not None
+            and n_tokens == n_seqs                          # 每条 seq 正好 1 token
+            and self.graph_runner.can_run(n_seqs)           # 该 batch size 已捕获
         )
+        if use_graph:
+            # graph 的静态 buffer 按 input_ids/positions/caches 的顺序（= step.seqs 顺序）填
+            logits = self.graph_runner.replay(input_ids, positions, caches)
+            ids_numel = n_tokens
+        else:
+            ids = torch.tensor(input_ids, dtype=torch.long, device=self.device)
+            pos = torch.tensor(positions, dtype=torch.long, device=self.device)
+            logits = self.model.forward_packed(ids, pos, cu_seqlens, caches, last_indices)
+            ids_numel = int(ids.numel())
+
+        # 3) 采样 + 状态推进。
+        #    先统一推进 num_computed_tokens 并挑出「本 step 要采样」的 seq；
+        #    全是 greedy 时一次 argmax + 一次 .tolist() 拿回所有 token —— 原来每条
+        #    seq 一次 apply_sampling().item() 是 N 次 GPU→CPU 同步，CUDA Graph 省下来
+        #    的 CPU 时间会被这里再吃掉（32 并发就是 32 次同步）。
+        now = time.perf_counter()
+        r = StepResult(num_seqs=n_seqs, num_tokens=ids_numel, num_preempted=len(step.preempted))
+        to_sample: List[int] = []
+        was_prefill = [False] * n_seqs
         for i, (seq, n) in enumerate(zip(step.seqs, step.num_new_tokens)):
-            was_prefill = seq.is_prefill
+            was_prefill[i] = seq.is_prefill
             seq.num_computed_tokens += n
             if seq.is_prefill:
                 # chunk 还没喂完 / 还在 prompt 内：本 step 不采样
                 r.num_prefill_seqs += 1
                 continue
-
-            tok = int(apply_sampling(logits[i:i + 1], seq.sampling).reshape(-1)[0].item())
+            # 跑完 prefill 的这一步要采样，但计数仍记 prefill（与 Phase 3 语义一致）
+            to_sample.append(i)
+        toks: List[int] = []
+        if to_sample:
+            if all(step.seqs[i].sampling.temperature <= 0 for i in to_sample):
+                # 全 greedy：一次 argmax，一次同步取回所有 token
+                rows = logits.index_select(
+                    0, torch.tensor(to_sample, dtype=torch.long, device=logits.device)
+                ) if len(to_sample) != n_seqs else logits
+                toks = rows.argmax(dim=-1).tolist()
+            else:
+                toks = [
+                    int(apply_sampling(logits[i:i + 1], step.seqs[i].sampling).reshape(-1)[0].item())
+                    for i in to_sample
+                ]
+        for i, tok in zip(to_sample, toks):
+            seq = step.seqs[i]
             seq.append_output(tok, now)
             if seq.eos_token_id is not None and tok == seq.eos_token_id:
                 seq.mark_finished("stop")
             elif seq.num_output_tokens >= seq.max_new_tokens:
                 seq.mark_finished("length")
-
-            if was_prefill:
+            if was_prefill[i]:
                 r.num_prefill_seqs += 1
             else:
                 r.num_decode_seqs += 1
-
             if seq.is_finished:
                 r.num_finished += 1
 

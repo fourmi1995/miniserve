@@ -1,0 +1,232 @@
+"""CUDA Graph runner（Phase 8）：消掉 decode step 的 CPU 侧开销。
+
+为什么是 CUDA Graph
+-------------------
+decode step 每条 sequence 只算 1 个 token，GPU 侧是「权重读一遍（~3.3GB / 912GB/s
+≈ 3.6ms 下限）」的带宽瓶颈；但 eager 下每个 step 还要从 Python 里构建 28 层 × 十几个
+算子（RMSNorm / linear / RoPE / KV 写入 / flash-decode / SwiGLU …）的 launch，
+CPU 侧要 30ms+ —— GPU 反而在等 CPU。CUDA Graph 把整段前向录成一张图，
+replay 时只有一次 `cudaGraphLaunch`，Python 侧不再逐个算子跑。
+
+难点与做法
+----------
+1. **动态形状**：图里的 grid / 内存地址在捕获时固定。这里的做法是
+   - **按 batch size 捕获 N = 1..max_batch 各一张**（decode 的 batch 就是 running 里
+     decode 序列的条数，1..max_num_sequences 很有限），不做 padding —— 每个 batch
+     独自一张图，不浪费算力；
+   - 所有「随数据变化」的量（input_ids、positions、block_tables、seq_lens、
+     write_block、write_slot）都放在**静态输入 buffer** 里，replay 前用
+     `copy_` 写入；图里的算子只引用这些 buffer 的地址，不新建张量。
+2. **host 同步**：`ops.paged_flash_decode` 默认用 `seq_lens.max().item()` 求
+   split 数 —— 捕获时不能有 `.item()`，所以传静态 `max_blocks`（= max_model_len /
+   block_size），split 数固定、由 kernel 内部按每条 seq 的真实 seq_len 截断。
+3. **host 侧状态（seq_len 推进、块申请）**：CUDA Graph replay 不会重跑 Python，
+   所以 replay 前由 runner 在 host 侧推进 `c.seq_len`；块申请也在 replay 前做完，
+   replay 时只把块号 copy 进静态 block_tables。
+4. **memory pool 复用**：多张图共享一个 `torch.cuda.graph_pool_handle()` 的 pool
+   与同一条捕获流，避免每张图各占一份中间 buffer。静态输出只有**一份**
+   `logits [max_batch, vocab]`，图内最后一步 `copy_` 进去，然后中间张量全部释放
+   回 pool 供下一张图/下一步复用。
+5. **输入拷贝不能同步**：默认 `copy_(cpu_tensor)` 会同步 stream（6 个小张量就是 6 次
+   同步，图省下的时间全还回去）。所以每张图配一份 **pinned host buffer**，replay 前
+   用 `copy_(..., non_blocking=True)` 把 6 个输入异步排进当前 stream，紧接着 replay，
+   顺序由 stream 保证。
+
+接口
+----
+    runner = CudaGraphRunner(model, kv_pool, max_batch=32, max_blocks=256)
+    logits = runner.replay(input_ids, positions, caches)   # 返回静态 logits 的前 N 行
+
+`replay` 的约束：
+- 每条 sequence 本 step 正好 1 个 token（decode）；
+- `caches` 按 batch 顺序给出；调用前 `c.seq_len` 是本 step 前的长度（KV 已写到的位置）；
+- 返回的是**静态输出张量的视图**，下一次 replay 会覆写它 —— 调用方要立刻取走结果。
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+
+import torch
+
+from ..model.qwen2 import Qwen2ForCausalLM
+
+
+class _BatchGraph:
+    """一个 batch size 的图 + 它的静态（device / pinned host）输入 buffer。"""
+
+    def __init__(self, batch: int, max_blocks: int, device: torch.device):
+        self.batch = batch
+        # device 侧输入：图里只引用它们的地址，replay 前由 pinned buffer 异步拷入
+        self.input_ids = torch.zeros(batch, dtype=torch.long, device=device)
+        self.positions = torch.zeros(batch, dtype=torch.long, device=device)
+        self.block_tables = torch.zeros((batch, max_blocks), dtype=torch.int32, device=device)
+        self.seq_lens = torch.zeros(batch, dtype=torch.int32, device=device)
+        self.write_block = torch.zeros(batch, dtype=torch.long, device=device)
+        self.write_slot = torch.zeros(batch, dtype=torch.long, device=device)
+        # host 侧 pinned buffer（异步 H2D 的源；不 pinned 的话 copy_ 会退化成同步）
+        self.input_ids_h = torch.zeros(batch, dtype=torch.long, pin_memory=True)
+        self.positions_h = torch.zeros(batch, dtype=torch.long, pin_memory=True)
+        self.block_tables_h = torch.zeros((batch, max_blocks), dtype=torch.int32, pin_memory=True)
+        self.seq_lens_h = torch.zeros(batch, dtype=torch.int32, pin_memory=True)
+        self.write_block_h = torch.zeros(batch, dtype=torch.long, pin_memory=True)
+        self.write_slot_h = torch.zeros(batch, dtype=torch.long, pin_memory=True)
+        self.graph: Optional[torch.cuda.CUDAGraph] = None
+
+    def static_dict(self, max_blocks: int) -> dict:
+        return {
+            "block_tables": self.block_tables,
+            "seq_lens": self.seq_lens,
+            "write_block": self.write_block,
+            "write_slot": self.write_slot,
+            "max_blocks": max_blocks,
+        }
+
+    def copy_inputs_async(self) -> None:
+        """把 pinned host buffer 异步拷到 device（同一条 stream 上排在 replay 之前）。"""
+        self.input_ids.copy_(self.input_ids_h, non_blocking=True)
+        self.positions.copy_(self.positions_h, non_blocking=True)
+        self.block_tables.copy_(self.block_tables_h, non_blocking=True)
+        self.seq_lens.copy_(self.seq_lens_h, non_blocking=True)
+        self.write_block.copy_(self.write_block_h, non_blocking=True)
+        self.write_slot.copy_(self.write_slot_h, non_blocking=True)
+
+
+class CudaGraphRunner:
+    """为 batch size 1..max_batch 各捕获一张 decode graph，replay 时填静态 buffer。"""
+
+    def __init__(
+        self,
+        model: Qwen2ForCausalLM,
+        kv_pool,
+        *,
+        max_batch: int,
+        max_blocks: int,
+    ):
+        if not torch.cuda.is_available():
+            raise RuntimeError("CudaGraphRunner 需要 CUDA")
+        self.model = model
+        self.kv_pool = kv_pool
+        self.max_batch = int(max_batch)
+        self.max_blocks = int(max_blocks)
+        self.block_size = kv_pool.block_size
+        self.max_tokens = self.max_blocks * self.block_size
+        self.device = kv_pool.device
+        self.graphs: Dict[int, _BatchGraph] = {}
+        self.num_failures = 0
+        # 所有图共享的静态输出（模型 dtype）。每张图在末尾把自己的 [N, vocab] 结果
+        # copy 进前 N 行；32 张图只占一份 [max_batch, vocab] 的显存（fp16 ~10MB）。
+        self.logits = torch.zeros(
+            (self.max_batch, model.config.vocab_size), dtype=model.dtype, device=self.device
+        )
+        # 共享 memory pool + 同一条捕获流（torch 文档：共享 pool 必须用同一条 stream）
+        self._pool = torch.cuda.graph_pool_handle()
+        self._capture_stream = torch.cuda.Stream()
+        self._capture()
+
+    # ------------------------------------------------------------------
+    # 捕获
+    # ------------------------------------------------------------------
+    def _capture(self) -> None:
+        for n in range(1, self.max_batch + 1):
+            g = _BatchGraph(n, self.max_blocks, self.device)
+            try:
+                self._capture_one(n, g)
+                self.graphs[n] = g
+            except Exception as exc:  # noqa: BLE001
+                # 捕获失败不能把整个引擎拖死：这个 batch size 退回 eager 路径
+                self.num_failures += 1
+                print(f"[cuda_graph] batch={n} 捕获失败，退回 eager: {exc!r}")
+
+    def _capture_one(self, n: int, g: _BatchGraph) -> None:
+        """标准捕获配方：side stream 预热 → 同步 → 捕获。"""
+        # 捕获用的 dummy caches 必须属于真实 kv_pool：图里的 KV 写入算子
+        # `pool.keys[layer, write_block, write_slot] = k` 会把 key 指针地址写死。
+        # 捕获时 write_block / write_slot 都是 0 → 只写物理块 0 的第 0 槽；
+        # 真实请求第一次写块 0 的第 0 槽时会覆写它，所以不会污染后续结果。
+        # static_decode 路径不读 block_table（块表来自静态 buffer），dummy 块表留空即可。
+        dummy = [self.kv_pool.allocate_sequence() for _ in range(n)]
+
+        stream = self._capture_stream
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(2):                      # 预热两遍：cuBLAS / Triton / allocator
+                with torch.no_grad():
+                    self.model.forward_packed(
+                        g.input_ids, g.positions, list(range(n + 1)), dummy, list(range(n)),
+                        static_decode=g.static_dict(self.max_blocks),
+                    )
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr, pool=self._pool, stream=stream):
+            with torch.no_grad():
+                out = self.model.forward_packed(
+                    g.input_ids, g.positions, list(range(n + 1)), dummy, list(range(n)),
+                    static_decode=g.static_dict(self.max_blocks),
+                )
+            # out 是图内中间张量：copy 进共享静态输出后引用即丢弃，pool 可把它复用给
+            # 下一张图的捕获 / replay。
+            self.logits[:n].copy_(out)
+        g.graph = gr
+
+    # ------------------------------------------------------------------
+    # replay
+    # ------------------------------------------------------------------
+    def can_run(self, n: int) -> bool:
+        return n in self.graphs
+
+    def replay(
+        self,
+        input_ids: List[int],
+        positions: List[int],
+        caches: List,                      # SequenceKVCache，按 batch 顺序（len(caches)=N）
+    ) -> torch.Tensor:
+        """填静态 buffer → replay → 推进 caches.seq_len → 返回静态 logits 的前 N 行。"""
+        n = len(caches)
+        g = self.graphs.get(n)
+        if g is None:
+            raise KeyError(f"没有 batch={n} 的 CUDA Graph（可捕获的: {sorted(self.graphs)}）")
+        if len(input_ids) != n or len(positions) != n:
+            raise ValueError(f"input_ids/positions 长度应为 {n}")
+
+        # 1) host 侧状态：按需申请块、算 write_block / write_slot / 新的 seq_len
+        bs = self.block_size
+        bt_rows: List[List[int]] = []
+        seq_ends: List[int] = []
+        wblocks: List[int] = []
+        wslots: List[int] = []
+        for c in caches:
+            pre = c.seq_len
+            end = pre + 1
+            if end > self.max_tokens:
+                raise ValueError(f"seq_len {end} 超过 CUDA Graph 块表上限 {self.max_tokens}")
+            need = (end + bs - 1) // bs
+            while len(c.block_table) < need:
+                c.block_table.append(self.kv_pool.allocator.allocate())
+            blocks = c.block_table.as_list()
+            # 块表宽度固定为 max_blocks，尾部补 0：kernel 按 seq_len 算出的 n_blocks 截断，
+            # 不会读到尾部；真实请求的一步最多新增 1 个块，所以不会超宽。
+            bt_rows.append(blocks[: self.max_blocks] +
+                           [0] * max(0, self.max_blocks - len(blocks)))
+            wblocks.append(c.block_table[pre // bs])
+            wslots.append(pre % bs)
+            seq_ends.append(end)
+
+        # 2) 写 pinned host buffer（纯 host memcpy，不碰 GPU）
+        g.input_ids_h.copy_(torch.tensor(input_ids, dtype=torch.long))
+        g.positions_h.copy_(torch.tensor(positions, dtype=torch.long))
+        g.block_tables_h.copy_(torch.tensor(bt_rows, dtype=torch.int32))
+        g.seq_lens_h.copy_(torch.tensor(seq_ends, dtype=torch.int32))
+        g.write_block_h.copy_(torch.tensor(wblocks, dtype=torch.long))
+        g.write_slot_h.copy_(torch.tensor(wslots, dtype=torch.long))
+
+        # 3) 异步 H2D（同 stream，排在 replay 之前）+ 整张图一次 launch
+        g.copy_inputs_async()
+        g.graph.replay()
+
+        # 4) 推进 host 侧 seq_len（图里不会重跑 Python，所以必须在这里做）
+        for c, end in zip(caches, seq_ends):
+            c.seq_len = end
+        return self.logits[:n]

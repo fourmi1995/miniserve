@@ -143,3 +143,14 @@ class EngineConfig:
     dtype: str = "float16"
     device: str = "cuda"
     seed: int = 0
+
+    # CUDA Graph（Phase 8）：对「每条 seq 正好 1 token」的纯 decode step 做捕获/重放。
+    # use_cuda_graph=False 时走原来的 eager 路径（消融对照用）。
+    use_cuda_graph: bool = True
+    # 为每个 batch size 1..max 各捕获一张图；0 表示按 max_num_sequences 自动取。
+    # 同时显存里要为每个图各留一份静态中间 buffer，batch 上限越大占用越多。
+    cuda_graph_max_batch: int = 0
+    # 静态块表宽度（= max_model_len / block_size 向下取整后向上取整）。
+    # 决定 split-KV 的 split 数：max_blocks=256 时 num_splits=8、blocks_per_split=32。
+    # 0 表示按 scheduler.max_model_len 自动算。
+    cuda_graph_max_blocks: int = 0

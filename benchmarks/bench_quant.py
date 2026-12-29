@@ -99,6 +99,10 @@ def main():
     if tag is None:
         raise SystemExit("必须指定 --tag fp16|w4a16（或 --compare）；分进程跑才能拿到干净的显存峰值")
     mdir = args.model if tag == "fp16" else args.quant_dir
+    # 量化路径（含 torch 回退）不走 CUDA Graph：w4a16_linear 的 torch 回退会按 x 的
+    # 形状反量化权重，图捕获会把形状写死。量化 benchmark 关心的是量化本身的显存/精度，
+    # 显式关掉 graph 让 fp16 / w4a16 两组在同一口径（都是 eager）下比较。
+    use_graph = False
 
     torch.cuda.reset_peak_memory_stats()
     tok = AutoTokenizer.from_pretrained(args.model)
@@ -115,7 +119,7 @@ def main():
     model = Qwen2ForCausalLM(mc, weights, device=torch.device("cuda"), quantized=quant, quant_group_size=gs)
     cfg = EngineConfig(model=mc,
                        scheduler=SchedulerConfig(max_num_batched_tokens=2048, max_num_sequences=32),
-                       dtype="float16", device="cuda")
+                       dtype="float16", device="cuda", use_cuda_graph=use_graph)
     cfg.cache.block_size = 16
     cfg.cache.num_gpu_blocks = 512
     eng = LLMEngine(cfg, model)

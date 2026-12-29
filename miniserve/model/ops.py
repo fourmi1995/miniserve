@@ -368,18 +368,25 @@ def paged_flash_decode(
     use_triton: Optional[bool] = None,
     max_splits: int = 8,
     split_blocks: int = 4,
+    max_blocks: Optional[int] = None,
 ) -> torch.Tensor:
     """分页 KV 上的 split-KV flash decoding。
 
     返回 [N, n_head, head_dim]。torch 回退路径走「gather KV + 普通 attention」，
     用于 CPU 单测与无 Triton 环境。
+
+    `max_blocks`：显式指定块表宽度（即 split 数按它算）。CUDA Graph 捕获时必须传：
+    默认路径用 `seq_lens.max().item()` 求当前 batch 的最大块数，这是一次 host↔device
+    同步，且结果随数据变化，捕获出来的图在 replay 时 grid / blocks_per_split 就固定错了。
+    传入后不再读 seq_lens，kernel 内部依然按每条 seq 真实的 seq_len 算 n_blocks 截断。
     """
     n_seq, n_head, head_dim = q.shape
     if n_seq == 0:
         return q
 
     if q.is_cuda and _use(use_triton):
-        max_blocks = int(seq_lens.max().item() + block_size - 1) // block_size
+        if max_blocks is None:
+            max_blocks = int(seq_lens.max().item() + block_size - 1) // block_size
         max_blocks = max(1, max_blocks)
         num_splits = max(1, min(max_splits, math.ceil(max_blocks / split_blocks)))
         blocks_per_split = max(1, math.ceil(max_blocks / num_splits))
@@ -393,6 +400,11 @@ def paged_flash_decode(
         )
         part_l = torch.zeros((n_seq, n_head, num_splits), dtype=torch.float32, device=q.device)
 
+        # 注意：part_acc / part_m / part_l 虽然 kernel 会整块覆盖写，但合并阶段的
+        # torch 算子读的也是这份新张量。CUDA Graph 捕获时显存池会把「生命周期结束
+        # 的临时张量」地址复用给后续算子，replay 时后续算子也会把同一地址覆写 ——
+        # 所以不能在 replay 里复用任何捕获前持久化的中间量；part_* 每步新分配，
+        # 由 graph 的 memory pool 自动处理。
         is_int8 = k_scales is not None
         ks = k_scales if is_int8 else k_cache
         vs = v_scales if is_int8 else v_cache
@@ -404,8 +416,12 @@ def paged_flash_decode(
             s_sb, s_ss, s_sh = k_scales.stride(0), k_scales.stride(1), k_scales.stride(2)
         else:
             s_sb = s_ss = s_sh = 0
-        bt = block_tables.to(torch.int32).contiguous()
-        sl = seq_lens.to(torch.int32).contiguous()
+        # 已经是 int32 + 连续时 no-op（CUDA Graph 里的静态 buffer 就是这种）；
+        # 非连续才真的拷一份，避免每层重复转换
+        bt = block_tables if (block_tables.dtype == torch.int32 and block_tables.is_contiguous()) \
+            else block_tables.to(torch.int32).contiguous()
+        sl = seq_lens if (seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()) \
+            else seq_lens.to(torch.int32).contiguous()
 
         _flash_decode_split_kernel[(n_seq, n_head, num_splits)](
             q.contiguous(), k_cache, v_cache, bt, sl,

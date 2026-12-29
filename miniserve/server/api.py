@@ -267,7 +267,8 @@ def _chunk(completion_id: str, created: int, model: str, *, delta: Dict[str, str
 def build_engine(model_dir: str, *, dtype: str = "float16", device: str = "cuda",
                  num_gpu_blocks: int = 0, block_size: int = 16,
                  max_num_sequences: int = 32, max_num_batched_tokens: int = 2048,
-                 prefill_chunk_size: int = 512) -> LLMEngine:
+                 prefill_chunk_size: int = 512,
+                 use_cuda_graph: bool = True) -> LLMEngine:
     from ..config import EngineConfig, ModelConfig, SchedulerConfig
     from ..model.quant_loader import load_model_dir
 
@@ -282,6 +283,7 @@ def build_engine(model_dir: str, *, dtype: str = "float16", device: str = "cuda"
         ),
         dtype=dtype,
         device=device,
+        use_cuda_graph=use_cuda_graph,
     )
     cfg.cache.block_size = block_size
     cfg.cache.num_gpu_blocks = num_gpu_blocks
@@ -304,6 +306,8 @@ def main() -> None:
     ap.add_argument("--max-num-sequences", type=int, default=32)
     ap.add_argument("--max-num-batched-tokens", type=int, default=2048)
     ap.add_argument("--prefill-chunk-size", type=int, default=512)
+    ap.add_argument("--no-cuda-graph", action="store_true",
+                    help="关闭 decode 阶段的 CUDA Graph（消融对照用）")
     args = ap.parse_args()
 
     engine = build_engine(
@@ -312,6 +316,7 @@ def main() -> None:
         max_num_sequences=args.max_num_sequences,
         max_num_batched_tokens=args.max_num_batched_tokens,
         prefill_chunk_size=args.prefill_chunk_size,
+        use_cuda_graph=not args.no_cuda_graph,
     )
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
     app = create_app(engine, tokenizer)
