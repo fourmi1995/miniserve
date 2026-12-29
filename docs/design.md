@@ -619,8 +619,20 @@ v1 的 BN=128 来自一次**被 launch 开销污染的** sweep（Triton Python �
 
 结论：**解包几乎免费**（与最初「解包开销大」的猜测相反），剩下的 12µs 全在
 `tl.trans` + mma 的 shared-memory 重排上。想把 446 拉回 774 GB/s 只能换 int4 tensor core
-（`mma.sync.aligned.*.s4.s8.s32`，Triton 的 `tl.dot` 只支持到 int8）或 cutlass 模板，
-两者都不在当前环境的可做范围内（无 cutlass、无 PTX 内联出 mma 的抽象）。
+（`mma.sync.aligned.*.s4.s8.s32`，Triton 的 `tl.dot` 只支持到 int8）或 cutlass 模板。
+
+**试过了：手写 CUDA C++ int4 mma 原型（`csrc/w4a16_gemm.cu`，未接入引擎）。**
+sm_86 上 ptxas 只接受 `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32`（`.s4.s8` 被拒）。
+激活按 group 量化成 8bit 再拆 hi/lo 两个 int4（`q = 16*hi + lo`、`q ∈ [-119,119]`）各跑一遍
+mma，权重 nibble 原样进 B。四轮迭代（v2 CTA 内 smem 量化 → v3 单 warp 4×m16 块（慢 3.5×，弃）
+→ v4 warp 网格分块 → v5 激活量化独立 kernel + 主 kernel 无 smem/barrier + 双缓冲预取）。
+v5 相对 fp16 cuBLAS（CUDA Graph 计时，gate_up M=1/8/32）：**1.70× / 1.99× / 1.70×**；
+Triton v3 是 **2.10× / 2.58× / 2.09×**；qkv M=1 1.95× vs 2.11×、down_proj 0.63× vs 1.09×。
+**四个 M 档 Triton 全胜或打平**，原因：① hi/lo 双 mma 让指令数翻倍，M 大先撞 compute；
+② 权重按 16B/线程 读只填半个 32B sector，down_proj 有效带宽掉到 105 GB/s；③ N=1536 的层
+CTA 数不足。要赢就得把 B 经 smem + `cp.async` 流水（cutlass 规模），收益不确定、
+工程量远超项目定位 → **默认路径保持 Triton v3，CUDA C++ 仅作探索记录**。
+精度：int4 mma 版 maxdiff 0.05~0.17（激活量化负担），Triton ≤0.016；两者 cos 均 1.0000。
 
 单 kernel 实测（`benchmarks/bench_w4a16_kernel.py`，纯 GPU 时间，CUDA Graph 捕获）：
 
@@ -659,7 +671,8 @@ v1 的 BN=128 来自一次**被 launch 开销污染的** sweep（Triton Python �
 - **没有做 int8 KV cache**（计划里的第二项）。
 - **`lm_head` / `embed_tokens` 未量化**：如果连它们一起量化，权重能到 ~1.0 GB。
 - ~~**量化 kernel 的 BLOCK 是写死的（16×16×32）**~~ → 已按 M 分档选型（见「kernel v2」），
-  但仍是固定分档而非 autotune；带宽只到 443/912 GB/s，剩下的是解包路径本身的效率问题。
+  但仍是固定分档而非 autotune；带宽只到 446/912 GB/s。**已试过手写 CUDA C++ int4 tensor core
+  （`csrc/w4a16_gemm.cu`，v2~v5），四档 M 全部输给 Triton v3**，故未接入引擎。
 - **perplexity 评测文本仅 169 字符**：绝对值意义有限，只能做相对比较。应该换更长的语料
   （如 wikitext / c4），但本环境外网受限。
 

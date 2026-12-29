@@ -55,6 +55,9 @@
 | o_proj（1536, 1536） | 0.91× | 0.98× | 0.88× | 0.93× | N 小、打平 |
 | down_proj（1536, 8960） | 1.09× | **1.29×** | 0.90× | 0.88× | K 大，acc-scale 收益最大 |
 
+> 同口径下还试过 CUDA C++ 的 int4 tensor core 原型（`mma.sync`），**四档 M 全输给上面的 Triton v3**
+> （gate_up M=1/8/32：1.70/1.99/1.70×），逐层对照见 §5.1。
+
 ### 总览 6 · HTTP 三方对照（32 请求，max_tokens=32，流式 SSE）
 
 | 并发 | MiniServe TTFT/TPOT (ms) · 吞吐 | vLLM eager · 吞吐 | vLLM 默认 · 吞吐 |
@@ -70,7 +73,8 @@
 | 配置 | 实测 TPOT | 权重下界（权重 ÷ 912 GB/s） | 比值 | 卡在哪 |
 |---|---|---|---|---|
 | fp16 | 7.05 ms | 3.4 ms（3.09 GB） | 2.1× | cuBLAS 已到 810 GB/s，剩下是 attention/norm/采样 |
-| w4a16 | 5.22 ms | 1.8 ms（1.61 GB） | 2.9× | kernel 只到 ~440 GB/s（见 §5 探针） |
+| w4a16（Triton v3） | 5.22 ms | 1.8 ms（1.61 GB） | 2.9× | kernel 只到 ~440 GB/s（见 §5 探针） |
+| w4a16（CUDA int4 mma 原型） | 未接入 | 1.8 ms | — | 单 kernel 更低（~350 GB/s），四档 M 全输 Triton，不作候选（§5.1） |
 
 ## 0. 环境
 
@@ -254,6 +258,60 @@ shared memory 再喂 tensor core）。所以 v3 的收益来自「少一次 [BN,
 不发散」，而想再往下贴到 774 GB/s 需要 int4 tensor core（`mma.sync...s4`）或 cutlass 模板，
 Triton 的 `tl.dot` 只支持到 int8，做不到。
 
+### 5.1 int4 tensor core（CUDA C++ `mma.sync` 原型）vs Triton v3
+
+按上面的探针结论试了手写 CUDA C++：`mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32`
+（sm_86 上 `.s4.s4` 能过 ptxas，`.s4.s8` 被拒）。激活在寄存器里按 group 量化成 8bit，
+拆成 hi/lo 两个 int4 各跑一遍 mma（`q = 16*hi + lo`，`q ∈ [-119,119]`）；权重 nibble
+原样进 B 操作数、不解包。原型脚本在 `miniserve/quant/csrc/w4a16_gemm.cu`（**未接入引擎**）。
+
+**四轮迭代**（同一份诊断脚本、CUDA Graph 计时，相对 fp16 cuBLAS，gate_up 17920×1536）：
+
+| 版本 | 结构 | M=1 | M=8 | M=32 | 结论 |
+|---|---|---|---|---|---|
+| v2 | CTA=4 warps，smem 共享激活量化，BM=16/BN=32 | 2.42× | 1.64× | 0.64× | M=1 能打，M 大时权重随 M 重读 |
+| v3 | 单 warp 内循环 4 个 m16 块（BM=64） | 0.70× | 0.44× | 0.21× | 4× 重复计算，慢 3.5×，弃 |
+| v4 | warp 网格 (MW×NW)，按 M 选 BM=16/32/64、BN=64 | 1.97× | 1.87× | 0.91× | M=8/32 改善，down_proj 仍 0.5× |
+| v5 | 激活量化拆独立小 kernel + 主 kernel 无 smem/barrier + 双缓冲预取 | 1.70× | **1.99×** | **1.70×** | M=8/32 最好，M=1 退一点 |
+
+**v5 vs Triton v3（相对 fp16 cuBLAS 的加速比，同口径 CUDA Graph 计时）**：
+
+| 层（N, K） | M | fp16（µs） | Triton v3 | CUDA v5 | CUDA v5 有效带宽 |
+|---|---|---|---|---|---|
+| gate_up（17920, 1536） | 1 | 68.0 | **2.10×** | 1.70×（40.0µs） | 354 GB/s |
+| | 8 | 81.8 | **2.58×** | 1.99×（41.1µs） | 346 GB/s |
+| | 32 | 101.0 | **2.09×** | 1.70×（59.5µs） | 239 GB/s |
+| | 128 | 129.4 | 0.78× | 0.67×（194.1µs） | 73 GB/s |
+| qkv（2560, 1536） | 1 | 16.8 | **2.11×** | 1.95×（8.6µs） | 236 GB/s |
+| | 8 | 12.4 | 1.37× | 1.26×（9.8µs） | 206 GB/s |
+| | 32 | 16.8 | 1.57× | 1.33×（12.6µs） | 161 GB/s |
+| | 128 | 25.8 | 0.95× | 0.68×（37.7µs） | 54 GB/s |
+| down_proj（1536, 8960） | 1 | 42.6 | **1.09×** | 0.63×（67.4µs） | 105 GB/s |
+| | 8 | 51.6 | **1.29×** | 0.71×（73.0µs） | 97 GB/s |
+| | 32 | 42.9 | 0.90× | 0.54×（79.6µs） | 89 GB/s |
+| | 128 | 77.9 | 0.88× | 0.38×（202.9µs） | 35 GB/s |
+
+**精度对照**（vs `dequantize_w4a16 → F.linear`）：
+
+| kernel | maxdiff | cos |
+|---|---|---|
+| Triton v3（fp16 `tl.dot`） | ≤ 0.016 | 1.0000 |
+| CUDA int4 mma（v2~v5，hi/lo 拆 8bit 激活） | 0.05~0.17 | 1.0000 |
+
+**结论（不换 Triton，原型留在 `csrc/`）**：
+
+- **四个 M 档上 Triton v3 全部小胜或打平**（gate_up 2.10/2.58/2.09 vs 1.70/1.99/1.70；
+  down_proj 1.09/1.29 vs 0.63/0.71）；唯一接近的是 qkv M=1（1.95 vs 2.11）。
+- **卡在哪**：① 激活 8bit 要拆 hi/lo 跑两遍 mma，指令数翻倍，M 大时先撞 compute
+  （gate_up M=128 掉到 0.67×）；② 权重按「8 行 × 4 word=16B」读，4 个 lane 只填满
+  半个 32B sector，down_proj（N=1536 → 48 CTA，只有 80 SM 的 60%）有效带宽掉到 105 GB/s；
+  ③ N 小的层 CTA 数不足（NSUB=1、NW=4 → BN=32 → 48 CTA）。
+- **数值**：int4 mma 版本的 maxdiff 比 Triton 大 3~10×（激活量化 + int32 累加的路子），
+  cos 仍 1.0000；若要上线还得补激活量化误差的评估。
+- 要把 int4 tensor core 真做快，得按 cutlass 的做法把 B 经 smem 预取 + `cp.async` 流水、
+  A 也走 smem，本质是重写一个 cutlass 规模的 kernel —— 收益不确定且工程量远超本项目定位，
+  **因此保留 Triton v3 为默认路径，CUDA C++ 仅作探索记录**。
+
 **归因**（详见 `docs/design.md` Phase 5）：
 
 - 量化 GEMM 数值精确（`w4a16_linear` vs `dequantize→F.linear` maxdiff ≤ 0.016）
@@ -261,7 +319,8 @@ Triton 的 `tl.dot` 只支持到 int8，做不到。
   gs=64 → +22.8%，gs=32 → +17.6%，o_proj/down_proj 保 fp16 → +12.3%
 - decode 是 memory-bound，权重小 4.3× 的优势在 kernel 能吃满带宽时兑现：gate_up 现在跑到
   446 GB/s（读路径单独能到 774，fp16 cuBLAS 810，峰值 912）
-  → 再往下要用 int4 tensor core / cutlass，而不是继续调 tile
+  → 再往下要用 int4 tensor core / cutlass，而不是继续调 tile；**已试过手写 int4 mma（见 §5.1），
+  四档 M 全输给 Triton v3**，因此默认路径保持 Triton
 - prefill（TTFT）仍是 compute-bound：w4a16 与 fp16 持平，不再有 2.6× 的倒退
 
 ## 6. HTTP 三方对照（Phase 6/7/8，最关键的一组）

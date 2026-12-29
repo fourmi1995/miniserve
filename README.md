@@ -194,8 +194,28 @@ M≥128 的 prefill 是 compute-bound，fp16 tensor core 略胜。
 | 完整 GEMM（+ trans + mma + scale） | 31.9 µs | 多出的 12 µs 全在 `tl.trans` + mma 路径上 |
 
 → decode 的瓶颈不是「解包太重」，而是 **fp16 张量要经 shared memory 重排才能喂 tensor core**。
-Triton 的 `tl.dot` 只支持到 int8、发不出 `mma.sync...s4`，所以再往下必须换 int4 tensor core
-（手写 PTX）或 cutlass 模板；这台机器上没有 cutlass + 构建链，本轮到此为止。
+Triton 的 `tl.dot` 只支持到 int8、发不出 `mma.sync`，所以按这条线索试了手写 CUDA C++ 的
+int4 tensor core（下一节）。
+
+### CUDA C++ int4 tensor core 原型（`mma.sync.m16n8k64.s32.s4.s4.s32`）
+
+按探针结论，把 GEMM 换成手写 int4 mma（激活按 group 量化成 8bit、拆 hi/lo 两次 mma，
+权重 nibble 原样进 B）。四轮迭代后（v5：激活量化拆独立 kernel + 主 kernel 无 smem/barrier
++ 双缓冲预取）仍**全面输给 Triton v3**——原型留在 `miniserve/quant/csrc/w4a16_gemm.cu`，
+**未接入引擎**。详细见 [docs/benchmark.md](docs/benchmark.md) §5.1。
+
+| 层（N, K） | M=1 Triton / CUDA | M=8 Triton / CUDA | M=32 Triton / CUDA |
+|---|---|---|---|
+| gate_up（17920, 1536） | **2.10×** / 1.70× | **2.58×** / 1.99× | **2.09×** / 1.70× |
+| qkv（2560, 1536） | **2.11×** / 1.95× | 1.37× / 1.26× | 1.57× / 1.33× |
+| down_proj（1536, 8960） | **1.09×** / 0.63× | **1.29×** / 0.71× | 0.90× / 0.54× |
+
+（加速比 = fp16 cuBLAS 耗时 ÷ 本实现耗时，CUDA Graph 计时。均 cos=1.0000；
+CUDA 版 maxdiff 0.05~0.17 vs Triton ≤0.016。）
+
+原因：激活 8bit 拆 hi/lo 让指令数翻倍、M 大时先撞 compute；权重按 16B 读只填半个 32B
+sector；N 小的层 CTA 数不足。要赢需要 cutlass 级别的 B 经 smem + `cp.async` 流水，
+工程量与收益不成比例，**结论是保留 Triton v3 为默认路径**。
 
 **诚实结论（写在 README 里，不粉饰）**：
 
@@ -215,7 +235,8 @@ Triton 的 `tl.dot` 只支持到 int8、发不出 `mma.sync...s4`，所以再往
   真正的问题不是「量化不划算」，而是**旧 kernel 只有 12 个 CTA、带宽只跑到 ~190 GB/s**。
 - **kernel 仍有 ~1.7× 的带宽余量**：同一套 tiling 只读权重能到 774 GB/s，完整 GEMM 只有
   446 GB/s —— 差在 `tl.trans` + mma 的 shared-memory 重排上（见上面的探针表）。
-  想打满带宽需要 int4 tensor core（`mma.sync...s4` 手写 PTX）或 cutlass 模板。
+  手写的 int4 tensor core 原型（`mma.sync...s4`）**跑不过 Triton v3**（见上一节），
+  所以默认路径保持 Triton；要打满带宽得走 cutlass 规模的工程。
 - **TTFT 已追平 fp16（41.2 vs 42.5 ms）**：prefill 是 compute-bound，解包开销仍在，
   但比改造前（93.9 ms）已快 2.3×。
 - **显存没有降那么多**：`embed_tokens` + `lm_head`（Qwen2.5-1.5B 的 vocab 151936×1536）
