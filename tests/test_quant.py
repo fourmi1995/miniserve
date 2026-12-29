@@ -77,18 +77,22 @@ def test_w4a16_linear_3d_input():
 
 
 def test_w4a16_group_size_choice_changes_fidelity():
-    """group_size 越小，量化误差越小（这是选 128 的依据）。"""
+    """group_size 越小，量化误差越小（这是选 128 的依据）。
+
+    判据用**相对 L2 误差**而不是逐元素 max 误差：max 由个别离群元素决定，
+    在随机权重上会抖动（同一配置不同随机种子能差 20%），无法稳定反映 group 大小的影响。
+    """
     w = _rand_w(64, 512, seed=3)
-    x = torch.randn(8, 512).to(torch.float16)
+    g = torch.Generator().manual_seed(7)
+    x = torch.randn(8, 512, generator=g).to(torch.float16)
     y_ref = torch.nn.functional.linear(x, w).float()
 
     errs = {}
     for gs in (32, 128, 512):
         packed, scales = quantize_w4a16(w, group_size=gs)
         y = w4a16_linear(x, packed, scales, group_size=gs, use_triton=False).float()
-        errs[gs] = (y - y_ref).abs().max().item()
-    assert errs[32] <= errs[128] + 1e-3
-    assert errs[128] <= errs[512] + 1e-3
+        errs[gs] = ((y - y_ref).norm() / y_ref.norm()).item()
+    assert errs[32] < errs[128] < errs[512], errs
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),

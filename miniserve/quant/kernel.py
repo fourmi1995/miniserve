@@ -24,13 +24,18 @@ v1 是「按 k 元素取 int32」（每个 int32 被重复读 8 次、每次还�
 2. **按 group 取 scale**：`BLOCK_K` 整除 `GROUP_SIZE` 时一个 k-tile 只属于一个 group，
    scale 退化成 `[BLOCK_N]` 的一维向量（每步一次小 load），不再逐元素查表。
 3. **tile 按 M 选型 + 融 bias**：`bias` 直接融进 epilogue（省每个 qkv 层一次加法 kernel）。
-   tile 选型来自 3080Ti 上的实测 sweep（gate_up 17920×1536）：
-     M≤32  → (16, 128, 128) 或 (16, 64, 128)
-     M=64  → (64, 64, 64)
-     M≥128 → (64, 64, 64)
-   实测（v2 interleave，gate_up 形状）：M=1 35µs vs fp16 cuBLAS 70µs（2.0×）；
-   M=8 37µs vs 84µs（2.3×）；M=32 50µs vs 104µs（2.1×）；M≥128 时两者接近
-   （prefill 是 compute-bound，fp16 的 tensor core 效率略胜）。
+   tile 选型来自 3080Ti 上 **用 CUDA Graph 捕获计时**的 sweep（4 个真实层形状 × M=1..512）；
+   关键结论是 **BLOCK_N 要窄（32）**：decode 时 grid 的 N 方向 tile 数是唯一能把 80 个 SM
+   铺满的维度，BLOCK_N=128 时 o_proj/down_proj 只有 12 个 CTA，带宽跑不到一半。
+     M≤16   → (16, 32, 128, warps=4, stages=3)
+     16<M≤128 → (32, 32, 128, 4, 3)
+     M>128  → (32, 32, 128, 4, 2)
+   实测（纯 GPU 时间，CUDA Graph 计时，含 fp16 cuBLAS 对照）：
+     gate_up M=1  28.6µs vs 67.8µs（**2.37×**）、M=8 28.6 vs 76.9（**2.69×**）、M=32 44.6 vs 91.5（2.05×）
+     qkv     M=1   9.5µs vs 19.7µs（**2.06×**）、M=8 9.5 vs 13.1（1.38×）
+     o_proj  M=8   7.8µs vs  7.2µs（0.92×）、down_proj M=8 42.6 vs 45.5（1.07×）
+   即「N 大的层（gate_up）w4a16 稳赢 2.4~2.7×，N 小的层基本打平」，M≥128 的 prefill 是
+   compute-bound，fp16 tensor core 略胜（0.85~0.95×）。
 
 调用方式
 --------
@@ -143,11 +148,14 @@ if TRITON_AVAILABLE:
 def _pick_tile(m: int, k: int, group_size: int) -> Optional[Tuple[int, int, int, int, int]]:
     """选 (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)。
 
-    数值来自 3080Ti 上的实测 sweep（gate_up / qkv / o_proj / down_proj × M=1..512）：
+    数值来自 3080Ti 上的实测 sweep（CUDA Graph 捕获计时，4 个真实层形状 × M=1..512）：
     - BLOCK_K 必须同时整除 K 与 group_size（scale 才能按 group 取向量）；
       K=1536 与 8960 都能被 128 整除，group_size=128 时优先 128。
-    - BLOCK_N 按 N 是否够大切：小 N 时 N 方向 tile 数太少，用窄一点的 BLOCK_N
-      保证 grid 铺满 SM（例如 down_proj 的 N=1536）。
+    - **BLOCK_N 固定 32**：decode 时只有 N 方向能提供足够的并行 tile 铺满 80 个 SM
+      （o_proj/down_proj 的 N=1536，BN=128 只有 12 个 CTA，BN=32 有 48 个）。
+      BN=32 下 gate_up（N=17920）在 M=1/8 快 fp16 cuBLAS 2.4~2.7×，o_proj 基本打平。
+    - num_stages=3 在 M≤128 全面最优；M>128 时 2 略好（更大的 M 已经能用 BM 方向
+      填满 SM，不需要靠多级流水线掩盖延迟）。
     """
     if _TILE_OVERRIDE is not None:
         t = tuple(_TILE_OVERRIDE)
@@ -164,10 +172,10 @@ def _pick_tile(m: int, k: int, group_size: int) -> Optional[Tuple[int, int, int,
     else:
         return None                                   # 不满足整除 → 走 torch 回退
     if m <= 16:
-        return (16, 64, bk, 4, 2)
-    if m <= 32:
-        return (32, 64, bk, 4, 2)
-    return (64, 64, 64 if bk == 128 else bk, 4, 2)
+        return (16, 32, bk, 4, 3)
+    if m <= 128:
+        return (32, 32, bk, 4, 3)
+    return (32, 32, bk, 4, 2)
 
 
 def w4a16_linear(
