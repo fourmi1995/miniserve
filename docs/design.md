@@ -570,28 +570,69 @@ Triton kernel 形状在捕获时固定为 `[N, K]`），图开关不改输出（
 
 | 配置 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | peak (MB) |
 |---|---|---|---|---|
-| fp16，关图 | 34.37 | 37.40 | 214.35 | 3796 |
-| fp16，开图 | 35.74 | **6.95** | **992.54** | 3814 |
-| w4a16，关图 | 105.77 | 41.34 | 184.48 | 1964 |
-| w4a16，开图 | 93.88 | **11.42** | **557.58** | 1982 |
+| fp16，关图 | 35.65 | 38.58 | 207.74 | 3796 |
+| fp16，开图 | 40.42 | 7.07 | 960.63 | 3814 |
+| w4a16，关图 | 42.82 | 50.19 | 160.06 | 1964 |
+| w4a16，开图 | 46.38 | **5.45** | **1161.85** | 1982 |
 
-**图带来的新结论**：W4A16 也吃到图（TPOT 41.3 → 11.4 ms，3.62×；吞吐 184.5 → 557.6，3.02×），
-**但开图后 fp16 反而比 w4a16 快 1.64×**（关图时只差 0.13×）。关图时两者都在等 CPU；
-图消掉 CPU 开销以后，GPU 时间直接暴露：fp16 的 112 层走 cuBLAS（tensor core 吃满），
-w4a16 的朴素 Triton kernel 每层多出解包 + 乘 scale，decode 反而更慢。量化只在
-memory-bound 才有利，且需要「解包几乎免费」的 kernel（smem 预算 / int4 tensor core / cutlass）。
+（上表在确认 `nvidia-smi` 干净 —— 0% 利用率 / 1MiB 显存 —— 之后测得。这台机器的 GPU 上
+出现过第三方挖矿进程 `bzminer`，会把所有读数拖慢 2.6~3.3×；第一版四格表就是被它污染的，
+已作废。）
+
+### kernel v2：把「解包」做到接近免费
+
+v1（Phase 5 落地时）是 16×16×32 固定 tile + 按 k 元素取 int32（每个 int32 被读 8 次）
++ 逐元素 gather scale。v2 改了四处：
+
+1. **按 int32 向量读 + 寄存器解包**：`qw` tile 读成 `[BLOCK_N, BLOCK_K//8]`，每个 int32
+   只读一次；8 个 nibble 用 `((qw << s) >> 28)` 做符号扩展 —— Triton 里 int32 的 `>>`
+   是算术右移，负数高位自动补 1，一步就落到 `[-8, 7]`，不需要 `where` 判断。
+2. **`tl.interleave` 树拼回 K 维**：3 层交错把 8 个 `[BN, BK/8]` 拼成 nibble 顺序正确的
+   `[BN, BK]`：`interleave(interleave(v0,v4), interleave(v2,v6))` 与 `...v1,v5 / v3,v7`
+   再最后一次 interleave。**不能用 3D reshape**（`qw[:, :, None] >> shift` 再 reshape）：
+   3D 张量会打散 `tl.dot` 期望的连续布局，实测慢 2.4×（gate_up M=8：98µs vs 41µs）。
+3. **scale 按 group 取**：`BLOCK_K` 整除 `GROUP_SIZE` 时一个 k-tile 只属于一个 group，
+   scale 退化成 `[BLOCK_N]` 的一维向量，每步一次小 load。
+4. **tile 按 M 选型 + bias 融进 epilogue**（省每层一次加法 kernel）。
+
+tile 选型的依据是 **CUDA Graph 捕获计时**的 sweep（4 个真实层形状 × M=1..512，
+`_pick_tile` 里落的是下表）：
+`M≤16 → (16,32,128,warps=4,stages=3)`、`M≤128 → (32,32,128,4,3)`、`M>128 → (32,32,128,4,2)`。
+
+**为什么 BN=32 是关键**：decode 时 M 只有 1~16，能把 80 个 SM 铺满的维度只剩 N ——
+o_proj/down_proj 的 N=1536 在 BN=128 下只有 12 个 CTA（带宽跑不到 1/3），BN=32 有 48 个。
+v1 的 BN=128 来自一次**被 launch 开销污染的** sweep（Triton Python 侧 launch 30~60µs/次，
+比这些 M 的 GPU 时间还长），那是这次返工的起点。
+
+单 kernel 实测（`benchmarks/bench_w4a16_kernel.py`，纯 GPU 时间，CUDA Graph 捕获）：
+
+| 层（N, K） | M=1 | M=8 | M=32 | M=128 |
+|---|---|---|---|---|
+| qkv（2560, 1536） | **2.12×** | 1.32× | 1.59× | 0.96× |
+| gate_up（17920, 1536） | **2.12×** | **2.53×** | **2.16×** | 0.79× |
+| o_proj（1536, 1536） | 0.89× | 0.92× | 0.92× | 0.94× |
+| down_proj（1536, 8960） | 0.94× | 1.08× | 0.85× | 0.88× |
+
+**图带来的新结论**：W4A16 也吃到图（TPOT 50.19 → 5.45 ms，9.2×；吞吐 160.1 → 1161.9，7.3×），
+**并且开图后 w4a16 反超 fp16 1.30×**（5.45 vs 7.07 ms）。这个方向相对 Phase 8 第一版
+（fp16 快 1.64×）是**反转过的**，原因不是「量化不划算」，而是旧 kernel 只有 12 个 CTA、
+带宽只跑到 ~190 GB/s：`decode` 是 memory-bound，权重小 4.3× 的优势只有在 kernel 能吃满
+带宽时才兑现。v2 的 gate_up 跑到 443 GB/s（fp16 cuBLAS 810 GB/s，峰值 912），
+即 **kernel 自己还有 ~1.8× 的带宽余量**，继续往下要走 int4 tensor core / cutlass，
+而不是继续调 tile。
 
 **诚实归因**：
 
-1. **量化 GEMM 本身精确**：`w4a16_linear` 与 `dequantize→F.linear` 的 maxdiff 0.0。
+1. **量化 GEMM 本身精确**：`w4a16_linear` 与 `dequantize→F.linear` 的 maxdiff ≤ 0.016，
+   perplexity 与改造前逐位一致（37.3375）。
 2. **精度损失大（+23.7% ppl）是 naive RTN 对称 int4 的极限**：每层权重相对误差约 12.5%；
    group_size 降到 64/32 也只到 +22.8% / +17.6%；把 o_proj/down_proj 留 fp16 能到 +12.3%。
    真正的 GPTQ/AWQ 用校准数据做误差补偿（Hessian、逐层重建）才能压到个位数。
-3. **关图时速度没有变快**（185 vs 214 tok/s）：1.5B 的 batch=8 decode 在 eager 下是 CPU-bound；
-   图一开（Phase 8）这个判断被验证——w4a16 的 TPOT 掉到 11.4ms，但 fp16 掉到 6.95ms，
-   量化 kernel 的解包开销成了瓶颈（见上表）。
-4. **量化后 TTFT 反而 2.6× 慢（93.9 vs 35.7 ms）**：prefill 是 compute-bound，
-   `w4a16_linear` 的「解包 + 乘 scale」在 prefill 上被放大。量化只对 memory-bound 的 decode 有利。
+3. **关图时 w4a16 慢 1.30×**（160.1 vs 207.7 tok/s）：1.5B 的 batch=8 decode 在 eager 下是
+   CPU-bound，两者都在等 Python；图一开差距才由 kernel 决定，方向反转。
+4. **prefill（TTFT）仍略慢 1.15×（46.4 vs 40.4 ms，多次运行 40~46 ms 波动）**：prefill 是
+   compute-bound，v2 的解包开销仍在，但 tile 从 16×16×32 换成 32×32×128 后比改造前快了
+   2.0×（93.9 → 46.4 ms）。
 5. **显存降了 48% 而不是 75%**：`embed_tokens` + `lm_head`（vocab 151936×1536）
    是 fp16、未量化，占 890 MB；量化层只有 644 MB。
 
@@ -601,7 +642,8 @@ memory-bound 才有利，且需要「解包几乎免费」的 kernel（smem 预�
   min-max 之外的补偿。
 - **没有做 int8 KV cache**（计划里的第二项）。
 - **`lm_head` / `embed_tokens` 未量化**：如果连它们一起量化，权重能到 ~1.0 GB。
-- **量化 kernel 的 BLOCK 是写死的（16×16×32）**：没有 autotune，可能不是最优。
+- ~~**量化 kernel 的 BLOCK 是写死的（16×16×32）**~~ → 已按 M 分档选型（见「kernel v2」），
+  但仍是固定分档而非 autotune；带宽只到 443/912 GB/s，剩下的是解包路径本身的效率问题。
 - **perplexity 评测文本仅 169 字符**：绝对值意义有限，只能做相对比较。应该换更长的语料
   （如 wikitext / c4），但本环境外网受限。
 
@@ -893,8 +935,8 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
 | HTTP 32 并发 TPOT p50 | 44.81 ms | **10.84 ms** | 4.1× |
 | HTTP 32 并发吞吐 | 633.5 tok/s | **1805.3 tok/s** | 2.85× |
 | HTTP 1 并发吞吐 | 27.48 tok/s | **132.97 tok/s** | 4.84× |
-| **W4A16 b8 TPOT / 吞吐**（`quant_w4a16*.json`） | 41.34 ms / 184.5 tok/s | **11.42 ms / 557.6 tok/s** | TPOT 3.62× / 吞吐 3.02× |
-| **W4A16 vs fp16（开图后）** | w4a16 略慢 0.13×（eager） | **fp16 快 1.64×**（6.95 vs 11.42 ms） | 见下表 |
+| **W4A16 b8 TPOT / 吞吐**（`quant_w4a16*.json`） | 50.19 ms / 160.1 tok/s | **5.45 ms / 1161.9 tok/s** | TPOT 9.2× / 吞吐 7.3× |
+| **W4A16 vs fp16（开图后）** | w4a16 慢 0.77×（eager） | **w4a16 快 1.30×**（5.45 vs 7.07 ms） | 见 Phase 5 一节 |
 
 峰值显存只多 ~18MB（3654.8 → 3672.9 MB，共享 pool 生效）。
 
@@ -904,8 +946,9 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
 和 vLLM 默认（2960.6 tok/s）的差距只剩 1.64×，来自 torch.compile 算子融合、
 更激进的调度与 prefix cache 等工程细节。
 **W4A16 也走同一套图**（`w4a16_linear` 的 Triton kernel 形状 `[N, K]` 按 batch 捕获即可），
-吞吐 184.5 → 557.6 tok/s；但开图后 fp16 反而快 1.64× —— 图消掉 CPU 开销后比的是 kernel
-效率，fp16 走 cuBLAS tensor core，w4a16 的解包开销占了大头（详见 Phase 5 一节）。
+吞吐 160.1 → 1161.9 tok/s；且开图后 w4a16 比 fp16 **快 1.30×** —— 图消掉 CPU 开销后
+比的是 kernel 效率，权重小 4.3× 的收益只有在 kernel 能吃满带宽时才兑现
+（kernel v2 重写后兑现了大半，详见 Phase 5 一节）。
 
 ### 已知不足（Phase 8）
 
@@ -921,9 +964,10 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
 - **vLLM 默认开图后仍比 MiniServe 快 1.64×**：来自 torch.compile / 算子融合、
   prefix cache、调度细节 —— 工程深度差距，不是机制差距。
 - ~~**不支持量化权重图**~~ → 已支持 W4A16（`w4a16_linear` 是 Triton kernel，形状在
-  捕获时固定为 `[N, K]`）：图开关不改输出，w4a16 TPOT 41.3 → 11.4 ms（3.62×）。
-  但开图后 fp16（6.95 ms）反而比 w4a16（11.42 ms）快 1.64× —— 这个「量化只对
-  memory-bound 有利」的结论需要更好的 int4 GEMM kernel 才能兑现。
+  捕获时固定为 `[N, K]`）：图开关不改输出，w4a16 TPOT 50.19 → 5.45 ms（9.2×）。
+  ~~但开图后 fp16 反而快 1.64×~~ → kernel v2（interleave 解包 + BN=32 铺满 SM）后
+  **w4a16 反超 fp16 1.30×**（5.45 vs 7.07 ms）；此前「量化只对 memory-bound 有利
+  但朴素 kernel 兑现不了」的判断，问题出在 kernel 只有 12 个 CTA 而非量化本身。
 - **int8 KV cache 仍未接**：`paged_flash_decode` 支持 `k_scales/v_scales`，但模型侧未启用。
 
 ---

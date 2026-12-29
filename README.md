@@ -139,43 +139,80 @@ Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索�
 | 权重张量总量 | 3.09 GB | 1.61 GB |
 | 其中量化层 | — | qweight+scales 644 MB（112 层） |
 | 显存 peak alloc（加载 + 评测，含图） | 3814 MB | 1982 MB（**−48%**） |
-| perplexity（固定中文文本） | 30.19 | 37.35（**+23.7%**） |
+| perplexity（固定中文文本） | 30.19 | 37.34（**+23.7%**） |
 | 8×32 tok 贪心一致 | — | 0/8 序列、40/256 token |
-| TTFT（batch=8，含图） | 35.7 ms | 93.9 ms |
-| TPOT（batch=8，含图） | **6.95 ms** | 11.42 ms |
-| 吞吐（batch=8 并发，含图） | **992.5 tok/s** | 557.6 tok/s（−43.8%） |
+| TTFT（batch=8，含图） | 40.4 ms | 46.4 ms |
+| TPOT（batch=8，含图） | 7.07 ms | **5.45 ms（快 1.30×）** |
+| 吞吐（batch=8 并发，含图） | 960.6 tok/s | **1161.9 tok/s（+21.0%）** |
 
 **CUDA Graph 开关四格对照**（同机同脚本，先开后关；图开关不改输出，两组 `outputs` 逐字节一致）：
 
 | 配置 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) |
 |---|---|---|---|
-| fp16，关图 | 34.37 | 37.40 | 214.35 |
-| fp16，开图 | 35.74 | **6.95** | **992.54** |
-| w4a16，关图 | 105.77 | 41.34 | 184.48 |
-| w4a16，开图 | 93.88 | **11.42** | **557.58** |
+| fp16，关图 | 35.65 | 38.58 | 207.74 |
+| fp16，开图 | 40.42 | 7.07 | 960.63 |
+| w4a16，关图 | 42.82 | 50.19 | 160.06 |
+| w4a16，开图 | 46.38 | **5.45** | **1161.85** |
+
+### 量化 GEMM kernel（v2）
+
+`w4a16_linear` 的 decode/prefill GEMM 经三轮重写后落地为：
+
+- **按 int32 向量读权重 + 寄存器解包**：`qw` tile 形状 `[BLOCK_N, BLOCK_K//8]`，每个 int32
+  只读一次；8 个 nibble 用 `((qw << s) >> 28)` 做符号扩展（int32 `>>` 是算术移位，
+  负数高位自动补 1，一步就落到 `[-8, 7]`）。
+- **`tl.interleave` 树拼回 K 维**：3 层交错把 8 个 `[BN, BK/8]` 拼成 nibble 顺序正确的
+  `[BN, BK]`。**不能用 3D reshape**（`qw[:, :, None] >> shift` 再 reshape）—— 会打散
+  `tl.dot` 期望的连续布局，实测慢 2.4×（gate_up M=8：98µs vs 41µs）。
+- **scale 按 group 取**：`BLOCK_K` 整除 `group_size` 时一个 k-tile 只属于一个 group，
+  scale 退化成 `[BLOCK_N]` 的一维向量，不再逐元素查表。
+- **tile 按 M 选型、bias 融进 epilogue**（省每层一次加法 kernel）。选型来自
+  **CUDA Graph 捕获计时**的 sweep：`M≤16 → (16,32,128)`、`M≤128 → (32,32,128)`、
+  `M>128 → (32,32,128, num_stages=2)`。关键是 **BLOCK_N 要窄**——decode 时只有 N 方向
+  能提供足够 tile 铺满 80 个 SM（o_proj/down_proj 的 N=1536：BN=128 只有 12 个 CTA，
+  BN=32 有 48 个）。
+
+单 kernel 实测（`benchmarks/bench_w4a16_kernel.py`，纯 GPU 时间，CUDA Graph 捕获）：
+
+| 层（N, K） | M=1 | M=8 | M=32 | M=128 |
+|---|---|---|---|---|
+| qkv（2560, 1536） | **2.12×** | 1.32× | 1.59× | 0.96× |
+| gate_up（17920, 1536） | **2.12×** | **2.53×** | **2.16×** | 0.79× |
+| o_proj（1536, 1536） | 0.89× | 0.92× | 0.92× | 0.94× |
+| down_proj（1536, 8960） | 0.94× | 1.08× | 0.85× | 0.88× |
+
+结论：**N 大的层（gate_up 占权重一半以上）w4a16 稳赢 2.1~2.6×，N 小的层基本打平**；
+M≥128 的 prefill 是 compute-bound，fp16 tensor core 略胜。
 
 **诚实结论（写在 README 里，不粉饰）**：
 
-- 量化 GEMM 本身**完全正确**（`w4a16_linear` vs `dequantize→F.linear` diff 0.0）。
+- 量化 GEMM 本身**完全正确**（`w4a16_linear` vs `dequantize→F.linear` maxdiff ≤ 0.016，
+  perplexity 与改造前逐位一致 37.3375）。
 - 但 **naive RTN 对称 int4 在这个模型上精度损失很大**：每层权重相对误差约 12.5%，
   28 层累积后 logits 余弦相似度 0.952，perplexity +23.7%，贪心输出几乎全变。
   把 group_size 降到 64/32 仍为 +22.8% / +17.6%；把 o_proj/down_proj 保留 fp16 能降到 +12.3%。
   → 这不是实现 bug，而是 **4bit 对称 RTN（无零点、无 Hessian 校准）的精度极限**，
   真正的 GPTQ/AWQ 用校准数据做误差补偿才能把损失压到个位数百分比。
 - **量化模型也能走 CUDA Graph**：`w4a16_linear` 是 Triton kernel，形状在捕获时固定为
-  `[N, K]`，按 batch size 分别捕图即可。w4a16 TPOT 41.3 → **11.4 ms（3.62×）**，
-  吞吐 184.5 → **557.6 tok/s（3.02×）**。
-- **但开图后 fp16 反而比 W4A16 快 1.64×**（6.95 vs 11.42 ms）：关图时两者都在等 CPU
-  （只差 0.13×）；图消掉 CPU 开销后，比的是 kernel 效率而非权重体积 —— fp16 走 cuBLAS
-  tensor core，`w4a16_linear` 每层多出解包 + 乘 scale，decode 反而更慢。
-  **量化只对 memory-bound 有利，但要兑现这个优势需要「解包几乎免费」的 kernel**
-  （smem 预算 / int4 tensor core / cutlass）。这正好是对此前推测的反面证据。
-- **量化后 TTFT 反而慢 2.6×（93.9 vs 35.7 ms）**：prefill 是 compute-bound，
-  朴素 w4a16 kernel 的解包开销在 prefill 上更明显。
+  `[N, K]`，按 batch size 分别捕图即可。w4a16 TPOT 50.19 → **5.45 ms（9.2×）**，
+  吞吐 160.1 → **1161.9 tok/s（7.3×）**。
+- **开图后 W4A16 反超 fp16 1.30×**（5.45 vs 7.07 ms）。这个方向是**修正过的**：
+  旧 kernel（16×16×32 tile + 3D reshape 解包）时测得「fp16 快 1.64×」，据此一度写成
+  「量化只对 memory-bound 有利、朴素 kernel 兑现不了」。换成 v2 kernel 后结论反转 ——
+  真正的问题不是「量化不划算」，而是**旧 kernel 只有 12 个 CTA、带宽只跑到 ~190 GB/s**。
+- **kernel 仍有 2.1× 的带宽余量**：gate_up M=1 用 32µs 搬完 14.1MB 的 int4 权重，等效
+  443 GB/s，而同样 27.5M 参数的 fp16 cuBLAS 能跑到 810 GB/s（峰值 912）。打满带宽的话
+  这个 kernel 还能再快 ~1.8×，方向是 int4 tensor core（`mma` 的 s4 变体）/ cutlass /
+  更好的 shared-memory 复用，而不是继续调 tile。
+- **TTFT 仍略慢（46.4 vs 40.4 ms，1.15×；多次运行 w4a16 在 40~46 ms 波动）**：prefill 是
+  compute-bound，v2 kernel 的解包开销仍在；但比改造前（93.9 ms）已快 2.0×。
+  decode 侧（TPOT 5.45~5.46 ms）则是逐次稳定的。
 - **显存没有降那么多**：`embed_tokens` + `lm_head`（Qwen2.5-1.5B 的 vocab 151936×1536）
   是 fp16、没量化，占 890 MB；量化层只有 644 MB。如果连这两层也量化，
   总权重才能到 ~1.0 GB。
-- **load_s 波动大**（fp16 1.6~7.2s、w4a16 0.6~11.9s，冷缓存），不要当结论。
+- **load_s 波动大**（fp16 1.9~13.2s、w4a16 0.5~12.8s，冷缓存），不要当结论。
+- **基准环境提示**：这台机器的 GPU 上出现过第三方挖矿进程（`bzminer`），会把所有读数
+  拖慢 2.6~3.3×。上表是在确认 `nvidia-smi` 干净（0% / 1MiB）后测的。
 
 → **下一步如果要把量化故事讲完**：换 GPTQ 式校准（Hessian / 逐层重建），或改成
 per-group 非对称（带 zero-point），这两条都在 `docs/plan.md` 的可选项里。
@@ -230,10 +267,10 @@ CPU 侧要 30ms+，GPU 反而在等 CPU。
 - `EngineConfig.use_cuda_graph` 默认开启（CUDA + Triton 时）；`--no-cuda-graph` 可关图做消融。
   捕获/初始化失败会逐 batch 降级回 eager，不会让服务起不来。
 - **W4A16 量化路径也支持**：`w4a16_linear` 的 Triton kernel 形状 `[N, K]` 在捕获时固定
-  （按 batch size 分别捕图），图开关不改输出。实测 w4a16 TPOT 41.3 → **11.4 ms（3.62×）**、
-  吞吐 184.5 → **557.6 tok/s（3.02×）**；但开图后 fp16（6.95 ms）比 w4a16（11.42 ms）
-  快 1.64×，因为 fp16 走 cuBLAS tensor core、w4a16 每层多出解包开销（详见
-  [W4A16 量化](#w4a16-权重量化phase-5) 一节）。
+  （按 batch size 分别捕图），图开关不改输出。实测 w4a16 TPOT 50.2 → **5.45 ms（9.2×）**、
+  吞吐 160.1 → **1161.9 tok/s（7.3×）**；开图后 w4a16 比 fp16 快 **1.30×**
+  （5.45 vs 7.07 ms，kernel v2 把 gate_up 的 decode GEMM 做到 fp16 的 2.1~2.6×，
+  详见 [W4A16 量化](#w4a16-权重量化phase-5) 一节）。
 
 **实测**（3080Ti，1.5B fp16，同脚本开/关图对比）：
 
