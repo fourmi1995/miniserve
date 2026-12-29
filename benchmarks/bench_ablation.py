@@ -81,11 +81,12 @@ def main():
     mc = ModelConfig.from_pretrained(args.model)
     weights = {k: v.cuda() for k, v in load_weights(args.model, dtype="float16").items()}
 
-    def make_engine():
+    def make_engine(use_cuda_graph: bool = True):
         cfg = EngineConfig(
             model=mc,
             scheduler=SchedulerConfig(max_num_batched_tokens=2048, max_num_sequences=32),
             dtype="float16", device="cuda",
+            use_cuda_graph=use_cuda_graph,
         )
         cfg.cache.block_size = 16
         cfg.cache.num_gpu_blocks = args.num_gpu_blocks
@@ -93,9 +94,9 @@ def main():
 
     rows = []
 
-    def run_case(name, enabled_fn, note=""):
+    def run_case(name, enabled_fn, note="", use_cuda_graph: bool = True):
         enabled_fn()
-        eng = make_engine()
+        eng = make_engine(use_cuda_graph=use_cuda_graph)
         # 只测前 `batch` 条（一次并发）
         res = _measure(eng, prompt_ids[: args.batch], args.max_new_tokens)
         row = {"config": name, "enabled": note or name, **res}
@@ -103,12 +104,15 @@ def main():
         print(f"{name:28s} ttft={res['ttft_ms']:8.2f} tpot={res['tpot_ms']:7.2f} "
               f"thr={res['throughput_tok_s']:8.2f}", flush=True)
 
-    # baseline：全部算子走 torch
-    run_case("all_torch", lambda: ops.set_triton(False), "baseline (torch fallback)")
+    # baseline：全部算子走 torch（CUDA Graph 也关掉 —— torch 回退里拿不到图，本来就不会捕）
+    run_case("all_torch", lambda: ops.set_triton(False), "baseline (torch fallback)",
+             use_cuda_graph=False)
 
-    # 逐个开启无法用单个全局开关区分（ops.set_triton 是总的），
-    # 所以这里只做「全关 vs 全开」+ 逐算子手动测（见 bench_ops_micro.py）。
-    run_case("all_triton", lambda: ops.set_triton(True), "all Triton kernels on")
+    # 全开 Triton，但分两行：eager vs CUDA Graph —— Phase 8 的单变量消融
+    run_case("all_triton_eager", lambda: ops.set_triton(True),
+             "all Triton kernels on, CUDA Graph off", use_cuda_graph=False)
+    run_case("all_triton_graph", lambda: ops.set_triton(True),
+             "all Triton + decode CUDA Graph", use_cuda_graph=True)
 
     ops.set_triton(True)
 
