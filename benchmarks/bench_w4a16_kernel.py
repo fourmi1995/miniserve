@@ -4,6 +4,7 @@
 为什么需要它：`bench_quant.py` 只看端到端（受调度/attention/HTTP 等影响），
 没法判断 kernel 本身的好坏。这里直接对 4 种线性层形状 × 多个 M 做
 「正确性（vs dequant→F.linear） + 耗时」的对照，调 tile 时用。
+耗时全部是 **CUDA Graph 捕获计时**得到的纯 GPU 时间（见 `_time` 的说明）。
 
 跑法（GPU 机器）：
     python benchmarks/bench_w4a16_kernel.py
@@ -40,32 +41,41 @@ def _sync() -> None:
     torch.cuda.synchronize()
 
 
-def _time(fn, warmup: int = 10, iters: int = 50) -> float:
-    """返回一次调用的 GPU 时间中位数（ms）。
+def _time(fn, repeats: int = 10, iters: int = 15) -> float:
+    """返回一次调用的纯 GPU 时间中位数（ms），用 CUDA Graph 捕获计时。
 
-    注意：**不能**用「每次调用 time.perf_counter + sync」—— Triton / cuBLAS 的
-    Python 侧 launch 开销有 30~60µs，比这些 M 下的 GPU 时间还长，会测成 launch 开销。
-    这里用 CUDA events 把连续 iters 次调用夹在一起（GPU 队列里连续跑，launch 开销
-    被隐藏），再除 iters。
+    为什么必须用图：Triton / cuBLAS 的 Python 侧 launch 开销有 30~60µs/次
+    （空的 Triton kernel 一次 launch 也要 14µs），比这些 M 下 kernel 本身的 GPU 时间
+    还长。用 `time.perf_counter + sync` 测到的是 launch 开销；用 CUDA events 把连续
+    iters 次调用夹在一起也不够（队列排空后 CPU 跟不上，GPU 会有空洞）。
+    正确做法是把 repeats 次调用**捕获进一张图**再 replay —— replay 不跑 Python，
+    测到的就是 kernel 的纯 GPU 时间。与 `bench_quant.py` 里引擎路径（也开图）一致。
     """
-    for _ in range(warmup):
-        fn()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(3):
+            fn()
+    torch.cuda.current_stream().wait_stream(s)
     _sync()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for _ in range(repeats):
+            fn()
+    for _ in range(3):
+        g.replay()
+    _sync()
+
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    _sync()
     ts = []
-    for _ in range(5):
+    for _ in range(iters):
         start.record()
-        for _ in range(iters):
-            fn()
+        g.replay()
         end.record()
         _sync()
-        ts.append(start.elapsed_time(end) / iters)
+        ts.append(start.elapsed_time(end) / repeats)
     ts.sort()
     return ts[len(ts) // 2]
 
@@ -74,7 +84,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tile", nargs=3, type=int, default=None, metavar=("BM", "BN", "BK"),
                     help="覆盖 kernel tile 大小（默认用 kernel 内部按 M 选）")
-    ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--iters", type=int, default=15, help="图的 replay 次数（取中位数）")
     args = ap.parse_args()
 
     if not torch.cuda.is_available():
