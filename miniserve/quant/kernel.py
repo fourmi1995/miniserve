@@ -148,19 +148,18 @@ if TRITON_AVAILABLE:
         )
 
 
-def _pick_tile(m: int, k: int, n: int,
-               group_size: int) -> Optional[Tuple[int, int, int, int, int]]:
+def _pick_tile(m: int, k: int, group_size: int) -> Optional[Tuple[int, int, int, int, int]]:
     """选 (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)。
 
     数值来自 3080Ti 上的实测 sweep（CUDA Graph 捕获计时，4 个真实层形状 × M=1..512）：
     - BLOCK_K 必须同时整除 K 与 group_size（scale 才能按 group 取向量）；
       K=1536 与 8960 都能被 128 整除，group_size=128 时优先 128。
-    - **BLOCK_N 由 N 和 M 一起决定**：decode 时只有 N 方向能提供足够多的 CTA 铺满 80 个 SM
-      （o_proj/down_proj 的 N=1536，BN=128 只有 12 个 CTA，BN=32 有 48 个）；
-      但 N 很大时（gate_up 的 N=17920）BN=32 的 CTA 太多、每 CTA 计算量太小，
-      BN=64 反而更快（M=8：gate_up 33.5µs vs BN=32 的 >36.6µs）。
-      实测分界在 N≈4096。
-    - num_stages=3 在 M≤128 全面最优；M>128 时 2 略好。
+    - **BLOCK_N 固定 32**：decode 时只有 N 方向能提供足够的并行 tile 铺满 80 个 SM
+      （o_proj/down_proj 的 N=1536，BN=128 只有 12 个 CTA，BN=32 有 48 个）。
+      gate_up（N=17920）试过 BN=64（CTA 数 280），端到端反而比 BN=32 慢 ~10%
+      （`bench_w4a16_kernel.py`：M=8 时 1.88× vs 2.53× fp16），因此统一 32。
+    - num_stages=3 在 M≤128 全面最优；M>128 时 2 略好（更大的 M 已经能用 BM 方向
+      填满 SM，不需要靠多级流水线掩盖延迟）。
     """
     if _TILE_OVERRIDE is not None:
         t = tuple(_TILE_OVERRIDE)
@@ -176,12 +175,11 @@ def _pick_tile(m: int, k: int, n: int,
         bk = 32
     else:
         return None                                   # 不满足整除 → 走 torch 回退
-    bn = 64 if n >= 4096 else 32
     if m <= 16:
-        return (16, bn, bk, 4, 3)
+        return (16, 32, bk, 4, 3)
     if m <= 128:
-        return (32, bn, bk, 4, 3)
-    return (32, bn, bk, 4, 2)
+        return (32, 32, bk, 4, 3)
+    return (32, 32, bk, 4, 2)
 
 
 def w4a16_linear(
@@ -201,7 +199,7 @@ def w4a16_linear(
     n = qweight.shape[0]
 
     use = TRITON_AVAILABLE and x.is_cuda and (_TRITON_ON if use_triton is None else use_triton)
-    tile = _pick_tile(m, k, n, group_size) if use else None
+    tile = _pick_tile(m, k, group_size) if use else None
     if tile is not None:
         BM, BN, BK, num_warps, num_stages = tile
         out = torch.empty((m, n), dtype=x.dtype, device=x.device)
