@@ -127,7 +127,7 @@ def test_static_decode_forward_matches_eager(tiny_gpu_model):
 
     # 下一步 decode：所有输入都是预建静态张量，走 static_decode 路径
     dec_ids = torch.tensor([11, 22, 33], dtype=torch.long, device="cuda")
-    dec_pos = torch.tensor([8, 9, 9], dtype=torch.long, device="cuda")
+    dec_pos = torch.tensor([8, 9, 10], dtype=torch.long, device="cuda")
     bt = torch.zeros((n, 8), dtype=torch.int32, device="cuda")
     for i, c in enumerate(caches):
         bt[i, :len(c.block_table)] = torch.tensor(c.block_table.as_list(), dtype=torch.int32, device="cuda")
@@ -138,7 +138,7 @@ def test_static_decode_forward_matches_eager(tiny_gpu_model):
           "write_slot": wslot, "max_blocks": 8}
     with torch.no_grad():
         static_logits = ms.forward_packed(dec_ids, dec_pos, [0, 1, 2, 3], caches, [0, 1, 2], static_decode=sd)
-    assert [c.seq_len for c in caches] == [8, 9, 9]       # 静态路径不推进 seq_len
+    assert [c.seq_len for c in caches] == [8, 9, 10]      # 静态路径不推进 seq_len
 
     # eager 对照：新开一个 pool 从同一个 prefill 重跑一遍，再走普通 decode
     pool2 = _tiny_pool(ms.config)
