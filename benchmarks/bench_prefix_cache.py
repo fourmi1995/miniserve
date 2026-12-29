@@ -79,7 +79,7 @@ def run_once(model_path, dtype, device, prompts, block_size, prefix_cache,
     engine = LLMEngine.from_weights(cfg, weights)
 
     # warmup 1 轮：先跑一条把前缀写进缓存（prefix cache 的意义就是跨请求复用）
-    seq = engine.add_request(prompts[0], 8, "greedy", None)
+    seq = engine.add_request(prompts[0], 8)
     engine.run()
     assert seq.is_finished
 
@@ -87,7 +87,7 @@ def run_once(model_path, dtype, device, prompts, block_size, prefix_cache,
     peak_blocks_before = engine.kv_pool.allocator.peak_allocated
     for rep in range(repeats):
         for p in prompts:
-            seq = engine.add_request(p, max_new_tokens, "greedy", None)
+            seq = engine.add_request(p, max_new_tokens)
             engine.run()
             ttfts.append(seq.ttft_ms)
             outs.append(list(seq.output_ids))
