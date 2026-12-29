@@ -64,6 +64,8 @@ def main():
     ap.add_argument("--max-new-tokens", type=int, default=32)
     ap.add_argument("--tag", choices=["fp16", "w4a16"], default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--no-cuda-graph", action="store_true",
+                    help="关闭 decode 阶段的 CUDA Graph（消融对照用）")
     ap.add_argument("--compare", action="store_true",
                     help="合并 quant_fp16.json 与 quant_w4a16.json 出对比表")
     args = ap.parse_args()
@@ -83,6 +85,16 @@ def main():
             "fp16": {k: v for k, v in fp16.items() if k != "outputs"},
             "w4a16": {k: v for k, v in w4.items() if k != "outputs"},
         }
+        # 关掉 CUDA Graph 的同口径对照（Phase 8 消融）：顺手核一遍 graph 开关不改输出
+        for name in ("quant_fp16_no_graph.json", "quant_w4a16_no_graph.json"):
+            p = res_dir / name
+            if not p.exists():
+                continue
+            d = json.loads(p.read_text(encoding="utf-8"))
+            payload[f"{d['tag']}_no_graph"] = {k: v for k, v in d.items() if k != "outputs"}
+            if d["tag"] in payload:
+                same = sum(1 for a, b in zip(d["outputs"], payload[d["tag"]]["outputs"]) if a == b)
+                payload[f"{d['tag']}_graph_off_keeps_outputs"] = f"{same}/{len(d['outputs'])}"
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         (res_dir / "quant.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print("wrote", res_dir / "quant.json")
@@ -99,10 +111,10 @@ def main():
     if tag is None:
         raise SystemExit("必须指定 --tag fp16|w4a16（或 --compare）；分进程跑才能拿到干净的显存峰值")
     mdir = args.model if tag == "fp16" else args.quant_dir
-    # 量化路径（含 torch 回退）不走 CUDA Graph：w4a16_linear 的 torch 回退会按 x 的
-    # 形状反量化权重，图捕获会把形状写死。量化 benchmark 关心的是量化本身的显存/精度，
-    # 显式关掉 graph 让 fp16 / w4a16 两组在同一口径（都是 eager）下比较。
-    use_graph = False
+    # Phase 8：量化模型也走 decode CUDA Graph（w4a16_linear 的 Triton kernel 是
+    # 按 x 形状算 grid，但捕获时形状固定为 [N, K] —— N 就是该 batch 的 decode 大小，
+    # 图按 batch size 分别捕获，所以形状天然静态）。--no-cuda-graph 可关图做消融。
+    use_graph = not args.no_cuda_graph
 
     torch.cuda.reset_peak_memory_stats()
     tok = AutoTokenizer.from_pretrained(args.model)
@@ -140,6 +152,7 @@ def main():
 
     payload = {
         "tag": tag,
+        "use_cuda_graph": use_graph,
         "load_s": round(load_s, 2),
         "ppl": round(p, 4),
         "ttft_ms": round(statistics.median(s.ttft_ms for s in seqs), 2),
@@ -149,7 +162,7 @@ def main():
         "kv_pool_mb": round(eng.kv_pool.kv_bytes() / 1024**2, 1),
         "outputs": outs,
     }
-    print(f"[{tag}] ppl={p:.4f} load={load_s:.1f}s thr={total_out/wall:.1f} "
+    print(f"[{tag}] graph={use_graph} ppl={p:.4f} load={load_s:.1f}s thr={total_out/wall:.1f} "
           f"tpot={payload['tpot_ms']:.1f}ms peak={peak:.0f}MB", flush=True)
     out = Path(args.out or res_dir / f"quant_{tag}.json")
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -277,3 +277,84 @@ def test_engine_cuda_graph_greedy_matches_eager(tiny_gpu_model):
     eng_g2 = make(True)
     got_all = [o.token_ids for o in eng_g2.generate(prompts, max_new_tokens=12)]
     assert got_all == ref, f"并发 graph 输出不一致:\n got={got_all}\n ref={ref}"
+
+
+# ---------------------------------------------------------------------------
+# 5. W4A16 量化路径 + CUDA Graph：与量化 eager 输出一致
+# ---------------------------------------------------------------------------
+def test_engine_w4a16_cuda_graph_greedy_matches_eager(tiny_gpu_model):
+    """量化层的 w4a16_linear 走 Triton kernel（形状固定为 [N, K]），也能被捕获。
+
+    判据：`use_cuda_graph=True/False` 两份量化引擎的 greedy 输出完全一致；
+    并且量化输出确实与 fp16 不同（保证图里真的走了量化层，而不是被回退成 F.linear）。
+    """
+    from miniserve.config import EngineConfig, SchedulerConfig
+    from miniserve.engine import LLMEngine
+    from miniserve.quant import quantize_w4a16
+
+    cfg, hf = tiny_gpu_model
+    mc = _model_config(cfg)
+    full = {k: v.cuda() for k, v in _hf_to_miniserve_weights(hf).items()}
+    group_size = 32
+    quantized = {}
+    weights = {}
+    quant_suffixes = ("self_attn.qkv", "self_attn.o_proj", "mlp.gate_up", "mlp.down_proj")
+    for k, v in full.items():
+        if k.startswith("layers.") and k.endswith(quant_suffixes):
+            quantized[k] = quantize_w4a16(v, group_size=group_size)
+        else:
+            weights[k] = v
+    assert quantized, "这个测试要求至少量化掉一层"
+    for name, (qw, sc) in quantized.items():
+        assert qw.dtype == torch.int32 and sc.dtype == torch.float16, name
+
+    def make(use_graph: bool):
+        ec = EngineConfig(
+            model=mc,
+            scheduler=SchedulerConfig(
+                max_num_batched_tokens=256, max_num_sequences=8,
+                enable_chunked_prefill=True, prefill_chunk_size=4,
+            ),
+            dtype="float16", device="cuda",
+            use_cuda_graph=use_graph,
+            cuda_graph_max_batch=8,
+            cuda_graph_max_blocks=16,
+        )
+        ec.cache.block_size = 16
+        ec.cache.num_gpu_blocks = 64
+        return LLMEngine.from_weights(ec, weights, quantized=quantized, quant_group_size=group_size)
+
+    torch.manual_seed(5)
+    prompts = [torch.randint(1, 256, (1, n), dtype=torch.long)[0].tolist()
+               for n in (7, 15, 16, 4, 30)]
+
+    eng_e = make(False)
+    assert eng_e.graph_runner is None
+    ref_q = [o.token_ids for o in eng_e.generate(prompts, max_new_tokens=12)]
+
+    # fp16 对照：量化后的输出不应与 fp16 完全相同（否则说明量化层没生效）
+    eng_fp16 = LLMEngine.from_weights(
+        EngineConfig(
+            model=mc,
+            scheduler=SchedulerConfig(max_num_batched_tokens=256, max_num_sequences=8,
+                                      enable_chunked_prefill=True, prefill_chunk_size=4),
+            dtype="float16", device="cuda", use_cuda_graph=False,
+            cuda_graph_max_batch=8, cuda_graph_max_blocks=16,
+        ),
+        full,
+    )
+    ref_fp16 = [o.token_ids for o in eng_fp16.generate(prompts, max_new_tokens=12)]
+    assert ref_q != ref_fp16, "量化输出与 fp16 完全一致：量化层可能没走到"
+
+    # batch=1 单条走图
+    eng_g = make(True)
+    assert eng_g.graph_runner is not None
+    assert eng_g.graph_runner.num_failures == 0, "W4A16 图捕获失败"
+    for p, r in zip(prompts, ref_q):
+        got = eng_g.generate([p], max_new_tokens=12)[0].token_ids
+        assert got == r, f"batch=1 W4A16 graph 输出不一致:\n got={got}\n ref={r}"
+
+    # 5 条并发（混合 batch size 的 decode step 都走图）
+    eng_g2 = make(True)
+    got_all = [o.token_ids for o in eng_g2.generate(prompts, max_new_tokens=12)]
+    assert got_all == ref_q, f"并发 W4A16 graph 输出不一致:\n got={got_all}\n ref={ref_q}"
