@@ -268,5 +268,5 @@ miniserve/
 - [x] Phase 4：≥3 个 kernel 优化 + 单变量消融数据
 - [x] Phase 5：W4A16（int8 KV 未做）+ 显存/精度/速度三张表
 - [x] Phase 6：SSE 服务 + 三方对照 + README/design.md/已知不足
-- [ ] （可选）varlen prefill attention kernel、CUDA Graph、prefix cache、
-      GPTQ 校准、int8 KV cache、speculative decoding
+- [x] Phase 7（可选）：varlen prefill attention kernel（GPU 实测数据待补）
+- [ ] （可选）CUDA Graph、prefix cache、GPTQ 校准、int8 KV cache、speculative decoding

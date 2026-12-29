@@ -632,6 +632,7 @@ uvicorn (asyncio)        EngineRunner 线程
   而 prefill 的 attention 还是「按序列 for 循环」逐条做 torch matmul（32 条 × 28 层 ×
   2 次），第一步就要 2.7 秒。要么把 prefill attention 写成真正的 varlen Triton kernel，
   要么限制每 step 收的 prefill token 数（让 TTFT 与吞吐做权衡）。
+  → 选了前者，见下面 Phase 7。
 - **TPOT p99 在 32 并发跳到 128ms**：长尾来自 chunked prefill 与 decode 混在同一 step，
   某几步 prefill 占用了大量预算，decode 被挤到后面。
 - SSE/HTTP 额外开销：并发 1 时 TTFT 107.8ms（engine 内部 prefill 只要 ~67ms），
@@ -647,11 +648,101 @@ uvicorn (asyncio)        EngineRunner 线程
 
 ### 已知不足（Phase 6 结束时）
 
-- **prefill attention 是 per-sequence 的 torch 循环**，没有 varlen kernel → TTFT 随并发线性涨。
+- **prefill attention 是 per-sequence 的 torch 循环**，没有 varlen kernel → TTFT 随并发线性涨
+  （已在 Phase 7 修掉，见下节）。
 - **无 prefix cache**：相同 system prompt 每条请求都重算。
 - **无 CUDA Graph**：每步 Python 侧构建 cu_seqlens/block_table 的开销仍在。
 - **OpenAI 面只做了最小子集**：没有 `/v1/completions`、tools、logprobs、stop 序列。
 - **没有背压**：pending 队列无上限（靠 `max_num_sequences` 在调度器里限流）。
+
+---
+
+## Phase 7 · varlen prefill attention kernel（可选优化）
+
+### 问题
+
+Phase 6 的 HTTP 压测暴露了最大的一块：32 并发 TTFT 2765.9ms，几乎随并发线性增长。
+根因在 `forward_packed` 的 attention —— 只有「每条 seq 恰好 1 个 token」的纯 decode 才走
+`paged_flash_decode`，含 prefill 的 step 一律回退成：
+
+```python
+for i in range(n_seq):
+    k_i, v_i = caches[i].update(k_i, v_i, layer_idx)   # materialize：把 KV 从块池拷出来
+    attn_out[s:e] = attention(q_i, k_i, v_i, is_causal=True)
+```
+
+32 条 seq × 28 层 = 896 次 gather + 896 次 matmul，每次 gather 都是 O(seq_len) 的显存往返。
+而 prefill 本该是 compute-bound 的 GEMM，这一步把算力全浪费在拷贝和 launch 上了。
+
+### 方案：一个 kernel 吃掉整个 packed batch
+
+新增 `ops.paged_varlen_attn(q, k_cache, v_cache, block_tables, seq_lens, cu_seqlens, positions, *, n_rep, block_size, sm_scale)`，
+语义与 `attention()` 对齐（fp32 分数 / softmax / 累加、causal、GQA），但：
+
+- **不 materialize**：直接在 kernel 里按 `block_table` 读分页 KV；
+- **并行维度是 query token**：grid = `(T, n_head)`，每个 program 负责「1 个 token × 1 个 head」，
+  沿自己 causal 范围内的 KV block 走 online softmax；
+- **与 decode 的分工**：decode 只有 1 个 query，并行度必须靠切 KV（`paged_flash_decode` 的
+  split-KV）；prefill 天然有 T 个 query，按 token 并行就够了。
+
+写入侧同样去循环 —— 所有 token 的物理位置在**层循环外**一次算好：
+
+```python
+seq_idx_t     = repeat_interleave(arange(n_seq), q_lens)        # token → 属于哪条 seq
+write_block_t = bt[seq_idx_t, positions // block_size]          # token → 物理块（查块表）
+write_slot_t  = positions % block_size                          # token → 块内槽位
+```
+
+层循环里只剩一次 `pool.keys[layer, write_block_t, write_slot_t] = k`（k 为 `[T, n_kv, hd]`），
+28 层共 28 次写入，而不是 896 次 `copy_`。
+
+### 两个 mask（最容易写错的地方）
+
+```python
+valid = (key_pos < seq_len) & (key_pos <= q_pos)
+```
+
+- `key_pos <= q_pos`：causal。**不能用 `torch.triu` 那种「相对偏移」**——同一个 packed
+  张量里不同 seq 的 q_len 不同，只有用「seq 内绝对位置」才成立，这也是 kernel 必须额外
+  收 `positions` 的原因（`cu_seqlens` 只能定位区间，定不出位置）。
+- `key_pos < seq_len`：本 step 之后的位置还没写进池。chunked prefill 的尾块里可能残留
+  上一轮的旧值，必须屏蔽，否则读到脏 KV。
+
+因果还带来一个免费的加速：block 索引 > `q_pos // block_size` 的块整块都被屏蔽，
+循环上界直接取 `(q_pos + block_size) // block_size`，前缀很短的 token 少读很多块。
+
+### 三条路径的分工（`forward_packed`）
+
+| 条件 | attention 实现 |
+|---|---|
+| 全 decode（每条 seq 1 token）+ paged + Triton | `paged_flash_decode`（split-KV） |
+| 含 prefill + paged + Triton | `paged_varlen_attn`（本节的 varlen kernel） |
+| 其余（CPU / 关 Triton / 非分页 cache） | 逐 seq `update + attention`（消融基线 `all_torch`） |
+
+第三条路径一行没改，所以 `bench_engine.py` 的 `all_torch` 基线仍然可复现，
+Phase 4 那组「attention 回退 vs kernel」的消融前提没被破坏。
+
+### 验证
+
+- `tests/test_ops.py::test_paged_varlen_attn_matches_torch`：三条 sequence 覆盖
+  「已有前缀 + chunked prefill 中段」「从空 cache 开始的 1-token prefill」「跨块且块表不连续」，
+  GQA `n_rep=3`，kernel 与 torch 回退 `atol=3e-3`。
+- torch 回退另外用**独立的朴素实现**（逐 token 全量 attention，不分页、不 repeat KV）
+  交叉验证过：max abs err `3.6e-7`，确保回退不是「自洽但错」。
+- `tests/test_continuous_batching.py`（14 例：packed vs 串行 logits `<1e-5`、并发 greedy vs HF、
+  chunked prefill、抢占后一致）在新路径下必须全绿 —— 这是端到端正确性的主判据。
+
+### 已知不足（Phase 7）
+
+- **每个 program 只算 1 个 query token**（`BLOCK_M=1`）：K/V 会被 `n_head` 个 program 重复读，
+  算术强度低，也没法用 `tl.dot` 的 tensor core。prompt 很长（≥1k token）时应该改成
+  `BLOCK_M=64/128` 的 tile 版 + `tl.dot`，并保证一个 program 不跨 sequence 边界。
+  当前 workload 的 prompt 平均 ~60 token，先按正确性优先实现。
+- **只支持 fp16 KV**：int8 KV cache 还没接进来（`paged_flash_decode` 已支持）。
+- **`block_size` / `head_dim` 必须是 2 的幂**（`tl.arange` 的硬要求），否则自动回退 torch。
+
+> 状态：实现与 CPU 侧交叉验证已完成；**GPU 单测与 HTTP 压测尚未跑**（远端训练机不可达），
+> 数字待补。
 - **vLLM 对照尚未完成**（vllm 需要 torch 2.14，正在单独 venv 安装）。
 
 ---
@@ -694,6 +785,7 @@ token budget / chunked prefill / 抢占、`forward_packed` 与逐条串行 logit
 
 `tests/test_ops.py`（Phase 4，6 个用例，需 CUDA + Triton，否则 skip）：`rms_norm`（含 residual）、
 `silu_mul`、`apply_rope`、`paged_flash_decode`（含 int8-KV 版）逐个与 torch 回退比数值。
+Phase 7 追加 `test_paged_varlen_attn_matches_torch`（混合 prefill/decode、跨块、GQA、causal）。
 
 `tests/test_quant.py`（Phase 5，6 个用例）：打包/解包往返、符号扩展、torch 回退误差
 （cosine > 0.99 且 L2rel < 0.15）、3D 输入、group_size 保真度单调、Triton vs torch（需 CUDA）。
