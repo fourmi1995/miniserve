@@ -88,13 +88,12 @@ class SpeculativeDecoder:
         self.device = target_model.device
         self.dtype = target_model.dtype
 
-        # draft 的单 token 前向走 CUDA Graph：一轮投机里 draft 要猜 γ 次、
-        # 每次都是 eager 逐层 launch（~11ms/次），这部分开销比省下的 target
-        # 前向还贵（所以第一版加速比只有 0.56）。draft 只有 batch=1，捕一张图
-        # 就够（CudaGraphRunner 按 batch size 建图，1..N 各一张，这里 N=1）。
-        # target 的单 token 前向（纠正 / 奖励 token 那一步）也走图：同样是 batch=1。
-        # 一个 prompt 16 token 里 target 要跑 ~8 次单 token 前向（每次 ~11ms eager，
-        # 走图后 ~5ms）—— 这部分省下来和 draft 省下来的是同一个量级。
+        # 单 token 前向走 CUDA Graph：一轮投机里 draft 要猜 γ 次（第一版里每次
+        # eager 逐层 launch，开销比省下的 target 前向还贵，加速比只有 0.56）；
+        # target 在纠正/奖励 token 那一步也要跑单 token 前向（一个 16 token 输出
+        # 约 8 次）。两边都只有 batch=1，各捕一张图就够（CudaGraphRunner 按
+        # batch size 建 1..N 各一张，这里 N=1）。
+        self.draft_runner = None
         self.target_runner = None
         if use_cuda_graph and torch.cuda.is_available() and self.device.type == "cuda":
             from ..model import ops
