@@ -40,17 +40,32 @@ def _sync() -> None:
     torch.cuda.synchronize()
 
 
-def _time(fn, warmup: int = 5, iters: int = 30) -> float:
-    """返回一次调用的中位耗时（ms）。"""
+def _time(fn, warmup: int = 10, iters: int = 50) -> float:
+    """返回一次调用的 GPU 时间中位数（ms）。
+
+    注意：**不能**用「每次调用 time.perf_counter + sync」—— Triton / cuBLAS 的
+    Python 侧 launch 开销有 30~60µs，比这些 M 下的 GPU 时间还长，会测成 launch 开销。
+    这里用 CUDA events 把连续 iters 次调用夹在一起（GPU 队列里连续跑，launch 开销
+    被隐藏），再除 iters。
+    """
     for _ in range(warmup):
         fn()
     _sync()
-    ts = []
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
     for _ in range(iters):
-        t0 = time.perf_counter()
         fn()
+    end.record()
+    _sync()
+    ts = []
+    for _ in range(5):
+        start.record()
+        for _ in range(iters):
+            fn()
+        end.record()
         _sync()
-        ts.append((time.perf_counter() - t0) * 1000)
+        ts.append(start.elapsed_time(end) / iters)
     ts.sort()
     return ts[len(ts) // 2]
 
