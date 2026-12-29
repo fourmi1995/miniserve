@@ -76,6 +76,7 @@ class SpeculativeDecoder:
         target_pool,
         draft_pool,
         num_speculative_tokens: int = 4,
+        use_cuda_graph: bool = True,
     ):
         if target_model.config.vocab_size != draft_model.config.vocab_size:
             raise ValueError("draft 与 target 的 vocab_size 必须一致")
@@ -87,8 +88,42 @@ class SpeculativeDecoder:
         self.device = target_model.device
         self.dtype = target_model.dtype
 
+        # draft 的单 token 前向走 CUDA Graph：一轮投机里 draft 要猜 γ 次、
+        # 每次都是 eager 逐层 launch（~11ms/次），这部分开销比省下的 target
+        # 前向还贵（所以第一版加速比只有 0.56）。draft 只有 batch=1，捕一张图
+        # 就够（CudaGraphRunner 按 batch size 建图，1..N 各一张，这里 N=1）。
+        self.draft_runner = None
+        if use_cuda_graph and torch.cuda.is_available() and self.device.type == "cuda":
+            from ..model import ops
+
+            if ops.triton_enabled():
+                from .cuda_graph import CudaGraphRunner
+
+                max_blocks = min(getattr(draft_pool, "num_blocks", 256), 256)
+                try:
+                    self.draft_runner = CudaGraphRunner(
+                        draft_model, draft_pool, max_batch=1, max_blocks=max_blocks
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[speculative] draft CUDA Graph 初始化失败，退回 eager: {exc!r}")
+                    self.draft_runner = None
+
     def _tok(self, ids: List[int]) -> torch.Tensor:
         return torch.tensor([ids], dtype=torch.long, device=self.device)
+
+    def _draft_step(self, tok: int, pos: int, cache) -> torch.Tensor:
+        """draft 对单个 token 做一次前向，返回 [vocab] 的 next-token logits。
+
+        有图走图（一次 cudaGraphLaunch），没图退回 eager。两条路径都要求
+        `cache.seq_len == pos`（即这个 token 将被写到第 pos 个槽位）。
+        """
+        if self.draft_runner is not None:
+            # replay 返回的是静态输出 buffer 的视图，下一次 replay 会覆写它 ——
+            # 这里 clone 一份（vocab 0.3MB，拷贝 ~2µs）免得调用方拿着悬空引用。
+            return self.draft_runner.replay([tok], [pos], [cache])[0].clone()
+        return self.draft.forward(
+            self._tok([tok]), cache=cache, is_prefill=False, past_len=pos
+        )[0, -1]
 
     @torch.no_grad()
     def generate(self, prompt_ids: List[int], max_new_tokens: int = 64,
@@ -116,16 +151,14 @@ class SpeculativeDecoder:
                 if gamma <= 0:
                     break
 
-                # ---- 1) draft 猜 γ 个候选（γ-1 次前向）----
+                # ---- 1) draft 猜 γ 个候选（γ-1 次前向；有图则走图）----
                 proposals: List[int] = []
                 dl = d_logits
                 for i in range(gamma):
                     tok = int(dl.argmax())
                     proposals.append(tok)
                     if i < gamma - 1:
-                        dl = self.draft.forward(
-                            self._tok([tok]), cache=d_cache, is_prefill=False, past_len=cached + i
-                        )[0, -1]
+                        dl = self._draft_step(tok, cached + i, d_cache)
                         stats.num_draft_forwards += 1
 
                 # ---- 2) target 一次前向验证 γ 个候选 ----
@@ -167,10 +200,7 @@ class SpeculativeDecoder:
                     d_cache.truncate(confirmed)
                 # draft 可能比 target 少算 1 个（全接受时它没算最后一个候选）
                 for pos in range(d_cache.seq_len, confirmed):
-                    d_logits = self.draft.forward(
-                        self._tok([proposals[pos - cached]]),
-                        cache=d_cache, is_prefill=False, past_len=pos,
-                    )[0, -1]
+                    d_logits = self._draft_step(proposals[pos - cached], pos, d_cache)
                     stats.num_draft_forwards += 1
 
                 pending = new_tokens[accepted] if len(new_tokens) > accepted else None
@@ -179,9 +209,7 @@ class SpeculativeDecoder:
                     t_logits = self.target.forward(
                         self._tok([pending]), cache=t_cache, is_prefill=False, past_len=confirmed
                     )[0, -1]
-                    d_logits = self.draft.forward(
-                        self._tok([pending]), cache=d_cache, is_prefill=False, past_len=confirmed
-                    )[0, -1]
+                    d_logits = self._draft_step(pending, confirmed, d_cache)
                     stats.num_target_forwards += 1
                     stats.num_draft_forwards += 1
                     cached = confirmed + 1
