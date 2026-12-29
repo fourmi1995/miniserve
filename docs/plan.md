@@ -281,7 +281,8 @@ miniserve/
 
 > 四个可选项全部代码落地、GPU 实测、文档与结果 JSON 入库。每个都是独立开关，默认关。
 > **一句话结果**：GPTQ 把 ppl 从 +23.7% 压到 **+1.47%**；int8 KV 省一半 KV 显存（代价 16% 延迟）；
-> prefix cache 把共享前缀 TTFT 压到 1/3（2.97×）；投机解码**正确性 4/4 过、但当前实现没加速**。
+> prefix cache 把共享前缀 TTFT 压到 1/3（2.97×）；投机解码**正确性 4/4 过、验证步图化后
+> 加速比 vs eager 2.0×（64 token 3.45×），但 vs 开图基线 0.61~0.74（未超过纯开图逐 token）**。
 
 ### 9.1 Prefix cache（块共享 + 引用计数）
 
@@ -344,15 +345,18 @@ miniserve/
   仍与 target 逐位一致 / truncate 回滚 / γ=1 退化）。
 - **基准脚本**：`benchmarks/bench_speculative.py --target ... --draft ... --gamma 4`
   输出接受率、加速比、与基线逐 token 一致率到 `benchmarks/results/speculative.json`。
-- **GPU 实测**（target 1.5B + draft 0.5B，4 条 prompt × 16 token，γ=2/3/4 扫描）：
+- **GPU 实测**（target 1.5B + draft 0.5B，4 条 prompt × 16 token，γ=2/3/4 扫描；
+  三条前向均走 CUDA Graph：`CudaGraphRunner`（batch=1）+ `VerifyGraphRunner`（验证步 q_len=γ））：
 
-  | γ | 接受率 α | tokens/target 前向 | 加速比 | 与基线一致 |
-  |---|---|---|---|---|
-  | 2 | 0.7091 | 0.947 | 0.556 | 4/4 |
-  | 3 | 0.6515 | 1.104 | 0.560 | 4/4 |
-  | 4 | 0.5974 | 1.233 | 0.557 | 4/4 |
+  | γ | 接受率 α | tokens/target 前向 | 加速比 vs eager | vs 开图基线 | 与基线一致 |
+  |---|---|---|---|---|---|
+  | 2 | 0.7091 | 0.947 | 2.06 | 0.606 | 4/4 |
+  | 3 | 0.6515 | 1.104 | 2.01 | 0.632 | 4/4 |
+  | 4 | 0.5974 | 1.233 | 1.99 | 0.615 | 4/4 |
+  | 4（64 token） | 0.6526 | 1.524 | 3.45 | 0.742 | 4/4 |
 
-- **诚实结论**：贪心正确性完美（4/4 逐位一致），但**加速比 0.56，没跑快**。不是接受率
-  的问题（γ=2 有 71%），是当前实现的 draft 走 eager 逐 token 前向，每次前向 ~40ms
-  launch 固定开销；16 token 输出 draft 要前向 ~19 次，超过省下的 target 前向（16→10.8）。
-  要真加速需要 ① draft 也走 CUDA Graph、② 采样 kernel 批量化（Phase 9 已知不足）。
+- **诚实结论**：贪心正确性完美（4/4 逐位一致）；验证步图化把投机墙钟压到 0.347s
+  （γ=4，16 token；上轮 0.607s，1.75×），vs 开图基线 0.372 → 0.615。但**仍未超过
+  「纯开图逐 token」**（64 token 时 0.742）：draft 0.5B 是 target 1.5B 的 1/3，一轮
+  3 次 draft 前向 + 1 次 target 验证 + 1 次纠正 token 前向，总 GPU 时间仍更高。
+  要净赚需 draft 相对更小或省掉纠正 token 的单 token 前向。

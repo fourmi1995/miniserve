@@ -1084,11 +1084,17 @@ target 的 argmax 覆盖 —— 结果与 target 单独贪心逐位一致。测�
 - `is_prefill=True` 的语义不只是「没有 cache」：是「q_len > 1，需要 causal mask」。
   验证 γ 个候选时 q_len=γ 且带 cache，必须走 is_prefill=True 分支，否则 mask 用错。
 
-**诚实结论（`benchmark.md` §9.4）**：**算法对、实现没优化**。接受率 α=0.60~0.71 不低，
-`tokens_per_target_forward` 也从 0.95 升到 1.23，但加速比只有 **0.56** ——
-原因是 draft 走 eager 逐 token 前向，每次 ~40ms 固定 launch 开销，1 条 16 token 输出
-draft 要前向 ~19 次，比省下的 target 前向（16 → 10.8）还贵。
-要真加速需要 ① draft 也开 CUDA Graph、② 采样 kernel 批量化。**不吹这个数**。
+**CUDA Graph**：三条前向都图化了 —— draft 逐 token 猜 / target 纠正·奖励单 token 前向走
+`CudaGraphRunner`（batch=1）；target 一次验证 γ 个候选走 `VerifyGraphRunner`
+（1 seq × q_len=γ，走 `forward_packed` 的 `static_varlen` 路 + `paged_varlen_attn`；
+按 γ 各捕一张图，pinned host buffer 异步 H2D）。图化前验证步是 28 层 eager launch。
+
+**诚实结论（`benchmark.md` §9.4）**：**正确性完美，验证步图化后墙钟 1.75×（0.607→0.347s），
+但仍没超过开图逐 token**。接受率 α=0.60~0.71，`tokens_per_target_forward` 1.23（64 token
+时 1.52），加速比 vs eager 2.0×（64 token 3.45×），但 **vs 开图基线只有 0.61~0.74**：
+draft（0.5B）是 target（1.5B）的 1/3，一轮 3 次 draft 前向 + 1 次 target 验证 + 1 次
+target 纠正 token 前向，总 GPU 时间仍高于 target 图逐 token。要净赚需要 draft 更小
+（0.5B/7B）或把 pending token 拼进下一轮验证。**不吹这个数**。
 
 ---
 
