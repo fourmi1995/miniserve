@@ -4,22 +4,48 @@
   "token_match": "40/256",
   "fp16": {
     "tag": "fp16",
-    "load_s": 1.5,
+    "use_cuda_graph": true,
+    "load_s": 7.2,
     "ppl": 30.1934,
-    "ttft_ms": 33.45,
-    "tpot_ms": 37.48,
-    "throughput_tok_s": 214.04,
-    "peak_mb": 3796.1,
+    "ttft_ms": 35.74,
+    "tpot_ms": 6.95,
+    "throughput_tok_s": 992.54,
+    "peak_mb": 3814.1,
     "kv_pool_mb": 224.0
   },
   "w4a16": {
     "tag": "w4a16",
-    "load_s": 11.87,
+    "use_cuda_graph": true,
+    "load_s": 6.67,
     "ppl": 37.3512,
-    "ttft_ms": 102.69,
-    "tpot_ms": 41.29,
-    "throughput_tok_s": 185.01,
+    "ttft_ms": 93.88,
+    "tpot_ms": 11.42,
+    "throughput_tok_s": 557.58,
+    "peak_mb": 1981.6,
+    "kv_pool_mb": 224.0
+  },
+  "fp16_no_graph": {
+    "tag": "fp16",
+    "use_cuda_graph": false,
+    "load_s": 1.65,
+    "ppl": 30.1934,
+    "ttft_ms": 34.37,
+    "tpot_ms": 37.4,
+    "throughput_tok_s": 214.35,
+    "peak_mb": 3796.1,
+    "kv_pool_mb": 224.0
+  },
+  "fp16_graph_off_keeps_outputs": "8/8",
+  "w4a16_no_graph": {
+    "tag": "w4a16",
+    "use_cuda_graph": false,
+    "load_s": 0.56,
+    "ppl": 37.3512,
+    "ttft_ms": 105.77,
+    "tpot_ms": 41.34,
+    "throughput_tok_s": 184.48,
     "peak_mb": 1963.6,
     "kv_pool_mb": 224.0
-  }
+  },
+  "w4a16_graph_off_keeps_outputs": "8/8"
 }

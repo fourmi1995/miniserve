@@ -1,11 +1,12 @@
 {
   "tag": "w4a16",
-  "load_s": 11.87,
+  "use_cuda_graph": true,
+  "load_s": 6.67,
   "ppl": 37.3512,
-  "ttft_ms": 102.69,
-  "tpot_ms": 41.29,
-  "throughput_tok_s": 185.01,
-  "peak_mb": 1963.6,
+  "ttft_ms": 93.88,
+  "tpot_ms": 11.42,
+  "throughput_tok_s": 557.58,
+  "peak_mb": 1981.6,
   "kv_pool_mb": 224.0,
   "outputs": [
     [

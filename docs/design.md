@@ -553,18 +553,33 @@ Triton `tl.dot` 要 fp16，所以 kernel 内：解包 int4 → 乘 scale（fp32�
 
 ### 精度与速度的实测（3080Ti，1.5B）
 
+> 下表是 Phase 7 之后的读数（**eager，无 CUDA Graph**）。Phase 8 开图后的四格对照见本节末尾。
+
 | 项 | fp16 | W4A16 |
 |---|---|---|
 | 权重张量总量 | 3.09 GB | 1.61 GB |
 | load 后 peak alloc | 3796 MB | 1964 MB（**−48%**） |
-| load 耗时（冷缓存，波动大） | 1.50 s | 11.9 s |
 | perplexity（固定中文文本） | 30.19 | 37.35（**+23.7%**） |
 | 8×32 贪心一致 | — | 0/8 序列，40/256 token |
 | TTFT（batch=8） | 33.5 ms | 102.7 ms |
 | TPOT（batch=8） | 37.5 ms | 41.3 ms |
 | 吞吐（batch=8，同 prompt 集） | 214.0 tok/s | 185.0 tok/s（−13.6%） |
 
-（Phase 7 之后复测；复测前是 167.95 vs 150.16 tok/s。）
+**Phase 8（decode CUDA Graph）之后复测**：W4A16 的 decode 也能被捕获（`w4a16_linear` 的
+Triton kernel 形状在捕获时固定为 `[N, K]`），图开关不改输出（两组 `outputs` 逐字节一致）。
+
+| 配置 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | peak (MB) |
+|---|---|---|---|---|
+| fp16，关图 | 34.37 | 37.40 | 214.35 | 3796 |
+| fp16，开图 | 35.74 | **6.95** | **992.54** | 3814 |
+| w4a16，关图 | 105.77 | 41.34 | 184.48 | 1964 |
+| w4a16，开图 | 93.88 | **11.42** | **557.58** | 1982 |
+
+**图带来的新结论**：W4A16 也吃到图（TPOT 41.3 → 11.4 ms，3.62×；吞吐 184.5 → 557.6，3.02×），
+**但开图后 fp16 反而比 w4a16 快 1.64×**（关图时只差 0.13×）。关图时两者都在等 CPU；
+图消掉 CPU 开销以后，GPU 时间直接暴露：fp16 的 112 层走 cuBLAS（tensor core 吃满），
+w4a16 的朴素 Triton kernel 每层多出解包 + 乘 scale，decode 反而更慢。量化只在
+memory-bound 才有利，且需要「解包几乎免费」的 kernel（smem 预算 / int4 tensor core / cutlass）。
 
 **诚实归因**：
 
@@ -572,12 +587,11 @@ Triton `tl.dot` 要 fp16，所以 kernel 内：解包 int4 → 乘 scale（fp32�
 2. **精度损失大（+23.7% ppl）是 naive RTN 对称 int4 的极限**：每层权重相对误差约 12.5%；
    group_size 降到 64/32 也只到 +22.8% / +17.6%；把 o_proj/down_proj 留 fp16 能到 +12.3%。
    真正的 GPTQ/AWQ 用校准数据做误差补偿（Hessian、逐层重建）才能压到个位数。
-3. **速度没有变快**（185 vs 214 tok/s）：1.5B 的 batch=8 decode 尚未完全带宽受限，
-   kernel launch + attention fp32 物化占比更大；量化 kernel 每次还要多做解包+乘 scale。
-   要看到量化提速需要更深的 batch / 更长 context，或先上 CUDA Graph。
-4. **量化后 TTFT 反而 3× 慢（102.7 vs 33.5 ms）**：Phase 7 把 prefill attention 提速后，
-   prefill 的时间基本全落在量化 GEMM 上；`w4a16_linear` 的「解包 + 乘 scale」在
-   compute-bound 的 prefill 上被放大。量化只对 memory-bound 的 decode 有利。
+3. **关图时速度没有变快**（185 vs 214 tok/s）：1.5B 的 batch=8 decode 在 eager 下是 CPU-bound；
+   图一开（Phase 8）这个判断被验证——w4a16 的 TPOT 掉到 11.4ms，但 fp16 掉到 6.95ms，
+   量化 kernel 的解包开销成了瓶颈（见上表）。
+4. **量化后 TTFT 反而 2.6× 慢（93.9 vs 35.7 ms）**：prefill 是 compute-bound，
+   `w4a16_linear` 的「解包 + 乘 scale」在 prefill 上被放大。量化只对 memory-bound 的 decode 有利。
 5. **显存降了 48% 而不是 75%**：`embed_tokens` + `lm_head`（vocab 151936×1536）
    是 fp16、未量化，占 890 MB；量化层只有 644 MB。
 
@@ -861,8 +875,10 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
   1. `static_decode` 路径（不捕获）与 eager flash decode 的 logits 一致；
   2. 捕获 → 连续 6 步 replay 与 eager 一致（含跨块边界：14/15/16 的预填长度在第 1 步就跨块）；
   3. batch 4 → 1 → 3 → 4 交替换图 replay 与 eager 一致；
-  4. 引擎级 `use_cuda_graph=True/False` 的 greedy 生成完全一致（batch=1 单条 + 5 条并发含 chunked prefill）。
-- 全量 GPU `pytest tests/ -q`：**50 passed**（另有 1 例 `test_concurrent_throughput_beats_serial`
+  4. 引擎级 `use_cuda_graph=True/False` 的 greedy 生成完全一致（batch=1 单条 + 5 条并发含 chunked prefill）；
+  5. **W4A16 量化路径 + 图**：量化后 `use_cuda_graph=True/False` 输出一致，且与 fp16 输出不同
+     （证明真的走了量化层）。
+- 全量 GPU `pytest tests/ -q`：**51 passed**（另有 1 例 `test_concurrent_throughput_beats_serial`
   是 CPU 计时比较，在共享机器上与 commit 2260c16 同样偶发失败，与本次改动无关）。
 
 **实测收益**（3080Ti，1.5B fp16，同脚本先关后开，见 benchmark.md §3 / §4 / §6）：
@@ -877,6 +893,8 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
 | HTTP 32 并发 TPOT p50 | 44.81 ms | **10.84 ms** | 4.1× |
 | HTTP 32 并发吞吐 | 633.5 tok/s | **1805.3 tok/s** | 2.85× |
 | HTTP 1 并发吞吐 | 27.48 tok/s | **132.97 tok/s** | 4.84× |
+| **W4A16 b8 TPOT / 吞吐**（`quant_w4a16*.json`） | 41.34 ms / 184.5 tok/s | **11.42 ms / 557.6 tok/s** | TPOT 3.62× / 吞吐 3.02× |
+| **W4A16 vs fp16（开图后）** | w4a16 略慢 0.13×（eager） | **fp16 快 1.64×**（6.95 vs 11.42 ms） | 见下表 |
 
 峰值显存只多 ~18MB（3654.8 → 3672.9 MB，共享 pool 生效）。
 
@@ -885,6 +903,9 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
 1805 tok/s @ 32 并发，超过 vLLM eager 的 750.7 tok/s（2.4×）。
 和 vLLM 默认（2960.6 tok/s）的差距只剩 1.64×，来自 torch.compile 算子融合、
 更激进的调度与 prefix cache 等工程细节。
+**W4A16 也走同一套图**（`w4a16_linear` 的 Triton kernel 形状 `[N, K]` 按 batch 捕获即可），
+吞吐 184.5 → 557.6 tok/s；但开图后 fp16 反而快 1.64× —— 图消掉 CPU 开销后比的是 kernel
+效率，fp16 走 cuBLAS tensor core，w4a16 的解包开销占了大头（详见 Phase 5 一节）。
 
 ### 已知不足（Phase 8）
 
@@ -897,7 +918,13 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
   —— 而且 split 数固定为 8，短序列也会起 8 个 split（由 kernel 截断，算力有少量浪费）。
 - **采样非 greedy 时仍有逐条 `.item()`**：只批量化了 greedy 路径；temperature/top-p
   需要逐条采样并同步。
-- **不支持 int8 KV / 量化权重图**：`bench_quant.py` 里显式 `use_cuda_graph=False`。
+- **vLLM 默认开图后仍比 MiniServe 快 1.64×**：来自 torch.compile / 算子融合、
+  prefix cache、调度细节 —— 工程深度差距，不是机制差距。
+- ~~**不支持量化权重图**~~ → 已支持 W4A16（`w4a16_linear` 是 Triton kernel，形状在
+  捕获时固定为 `[N, K]`）：图开关不改输出，w4a16 TPOT 41.3 → 11.4 ms（3.62×）。
+  但开图后 fp16（6.95 ms）反而比 w4a16（11.42 ms）快 1.64× —— 这个「量化只对
+  memory-bound 有利」的结论需要更好的 int4 GEMM kernel 才能兑现。
+- **int8 KV cache 仍未接**：`paged_flash_decode` 支持 `k_scales/v_scales`，但模型侧未启用。
 
 ---
 
@@ -946,9 +973,12 @@ Phase 7 追加 `test_paged_varlen_attn_matches_torch`（混合 prefill/decode、
 `tests/test_server.py`（Phase 6，4 个用例）：`/health`、`/v1/models`、非流式 JSON、SSE 与非流式
 文本一致、4 并发请求真的被批处理（step 数 ≤ 12 而不是串行的 24）。
 
-`tests/test_cuda_graph.py`（Phase 8，4 个用例，需 Triton + CUDA 否则 skip）：`static_decode`
+`tests/test_cuda_graph.py`（Phase 8，5 个用例，需 Triton + CUDA 否则 skip）：`static_decode`
 路径与 eager 一致；捕获 + 连续 6 步 replay（跨块边界）与 eager 一致；batch 4/1/3/4 交替换图
-与 eager 一致；引擎级 `use_cuda_graph=True/False` 的 greedy 输出完全一致。
+与 eager 一致；引擎级 `use_cuda_graph=True/False` 的 greedy 输出完全一致；
+**W4A16 量化路径 + CUDA Graph**（`w4a16_linear` 也能被捕获，与量化 eager 输出一致、
+且与 fp16 输出不同）。
 
-**当前结果**：GPU（3080Ti）上 **50 passed**（另有 1 例 CPU 计时对比测试在共享机器上偶发失败，
-与基线 commit 行为一致）；纯 CPU 上 **39 passed / 12 skipped**（Triton 与 CUDA Graph 用例整份跳过）。
+**当前结果**：GPU（3080Ti）上 **51 passed**（另有 1 例 CPU 计时对比测试在共享机器上偶发失败，
+与基线 commit 行为一致；`--deselect` 后 51 passed）；纯 CPU 上 **39 passed / 12 skipped**
+（Triton 与 CUDA Graph 用例整份跳过）。

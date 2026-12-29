@@ -124,30 +124,55 @@ TTFT 从「随并发放大」变成「几乎不动」（32 → 40 ms），说明
 
 ## 5. W4A16 量化（Phase 5，分进程跑）
 
+**Phase 8 之后（开 decode CUDA Graph）**：
+
 | 项 | fp16 | W4A16 | 变化 |
 |---|---|---|---|
 | 权重总量 | 3.09 GB | 1.61 GB | −48% |
 | 其中量化层（112 层） | — | 644 MB（qw 625 + scales 19.5） | — |
 | 未量化（embed + lm_head + norm） | — | 890 MB | — |
-| load 耗时（冷缓存，波动大） | 1.50 s | 11.9 s | — |
-| peak alloc | 3796 MB | 1964 MB | **−48%** |
+| peak alloc | 3814 MB | 1982 MB | **−48%** |
 | perplexity | 30.1934 | 37.3512 | **+23.71%** |
 | 8×32 贪心一致 | — | 0/8 序列，40/256 token | — |
-| 吞吐（batch=8） | 214.04 tok/s | 185.01 tok/s | −13.6% |
-| TTFT / TPOT（batch=8） | 33.45 / 37.48 | 102.69 / 41.29 | 变慢 |
+| TTFT / TPOT（batch=8） | 35.74 / **6.95** ms | 93.88 / **11.42** ms | TTFT 2.63× 慢 / TPOT 1.64× 慢 |
+| 吞吐（batch=8） | **992.5 tok/s** | 557.6 tok/s | **−43.8%** |
 
-（Phase 7 之后复测；复测前是 167.95 vs 150.16 tok/s，TTFT 394.46 vs 450.51 ms。）
+**CUDA Graph 开关四格对照**（同机同脚本，`quant_fp16{,_no_graph}.json` / `quant_w4a16{,_no_graph}.json`）：
+
+| 配置 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | peak (MB) |
+|---|---|---|---|---|
+| fp16，关图 | 34.37 | 37.40 | 214.35 | 3796 |
+| fp16，开图 | 35.74 | **6.95** | **992.54** | 3814 |
+| w4a16，关图 | 105.77 | 41.34 | 184.48 | 1964 |
+| w4a16，开图 | 93.88 | **11.42** | **557.58** | 1982 |
+
+- 图开关**不改输出**：fp16 / w4a16 两组 `outputs` 逐字节一致（`8/8` 序列）；量化后仍
+  0/8 序列、40/256 token 与 fp16 一致（与 Phase 5 相同）。
+- **W4A16 也吃到了图**：TPOT 41.34 → **11.42 ms（3.62×）**，吞吐 184.5 → **557.6 tok/s（3.02×）**。
+  图捕获对 `w4a16_linear` 的 Triton kernel 完全可行（形状 `[N, K]` 在捕获时固定）。
+- **但开图后 fp16 反而比 W4A16 快 1.64×**：关图时 w4a16 只慢 0.13×（184.5 vs 214.4），
+  因为两者都在等 CPU；图消掉 CPU 开销以后，「w4a16 的解包 + 乘 scale」就暴露在
+  GPU 时间上 —— fp16 的 112 层走 cuBLAS（tensor core 吃满），w4a16 的朴素 Triton kernel
+  每层多出解包步骤，decode 反而更慢。**这正是之前「量化只对 memory-bound decode 有利」
+  预测的反面证据**：本实现里 1.5B batch=8 的 decode（batch=8 时 N=8 很小）仍的
+  compute 效率差距 > 权重读带宽优势（3.09→1.61 GB 省下的 ~1.6ms/step）。
+  → 要真正提速需要更好的 int4 GEMM kernel（smem 预算解包 / int4 tensor core / cutlass）。
+- **TTFT 仍 2.63× 慢**（93.9 vs 35.7 ms）：prefill 是 compute-bound，朴素 w4a16 kernel
+  的解包开销在 prefill 上更明显（Phase 5 时就 +3×，图不影响这一点）。
+- **显存只降 48%**：vocab 151936×1536 的 embed + lm_head 是 fp16（890 MB）。
+- **load_s 不可横比**：这份结果是冷缓存（fp16 7.2s / w4a16 6.7s），各进程独立启动；
+  旧读数 1.50 vs 11.9 s 同一份脚本不同次运行，波动大，别当结论。
 
 **归因**（详见 `docs/design.md` Phase 5）：
 
 - 量化 GEMM 数值精确（`w4a16_linear` vs `dequantize→F.linear` maxdiff = 0.0）
 - +23.7% ppl 是 **naive RTN 对称 int4 的极限**：每层权重相对误差 ~12.5%；
   gs=64 → +22.8%，gs=32 → +17.6%，o_proj/down_proj 保 fp16 → +12.3%
-- 速度没变快：1.5B batch=8 decode 还没到纯带宽受限，kernel launch 与 attention 占比更大
-- **TTFT 反而 3× 慢**：Phase 7 把 prefill attention 提速后，prefill 的时间基本全落在
-  量化 GEMM 上，而 `w4a16_linear` 的「解包 + 乘 scale」在 compute-bound 的 prefill 上被放大
-  → 量化只对 memory-bound 的 decode 有利
-- 显存只降 48%：vocab 151936×1536 的 embed + lm_head 是 fp16（890 MB）
+- 关图时速度没变快（184.5 vs 214.4）：CPU-bound，量化 kernel 的优势被 launch 开销盖住
+- 开图后 fp16 更快（992.5 vs 557.6）：GPU-bound 以后比的是 kernel 效率，不是权重体积；
+  fp16 走 cuBLAS tensor core，w4a16 的朴素 Triton kernel 解包开销占大头
+- **TTFT 反而 2.6× 慢**：prefill 是 compute-bound，解包开销被放大
+  → 量化只对 memory-bound 的 decode 有利，且需要「解包几乎免费」的 kernel 才能兑现
 
 ## 6. HTTP 三方对照（Phase 6/7/8，最关键的一组）
 
@@ -225,7 +250,7 @@ HTTP 还多出 tokenizer 编码、SSE 序列化、HTTP 往返、以及每个 chu
 # 环境
 source /root/miniserve_env.sh
 
-# 单测（GPU 上 50 passed；CPU 上 39 passed / 12 skipped）
+# 单测（GPU 上 51 passed；CPU 上 39 passed / 12 skipped）
 cd /root/miniserve && pytest tests/ -q
 
 # 引擎内基线 + continuous batching（--no-cuda-graph 可关图做消融）
@@ -247,7 +272,11 @@ python benchmarks/bench_kv_memory.py --model $M --num-requests 8
 python benchmarks/bench_ablation.py --model $M --batch 8
 python scripts/quantize_w4a16.py --model $M --out /root/models/Qwen2.5-1.5B-W4A16
 python benchmarks/bench_quant.py --tag fp16  --out benchmarks/results/quant_fp16.json
-python benchmarks/bench_quant.py --tag w4a16 --out benchmarks/results/quant_w4a16.json
+python benchmarks/bench_quant.py --tag fp16  --no-cuda-graph --out benchmarks/results/quant_fp16_no_graph.json
+python benchmarks/bench_quant.py --tag w4a16 --quant-dir /root/models/Qwen2.5-1.5B-W4A16 \
+    --out benchmarks/results/quant_w4a16.json
+python benchmarks/bench_quant.py --tag w4a16 --quant-dir /root/models/Qwen2.5-1.5B-W4A16 \
+    --no-cuda-graph --out benchmarks/results/quant_w4a16_no_graph.json
 python benchmarks/bench_quant.py --compare
 
 # HTTP 三方对照（--no-cuda-graph 可关图做消融）
@@ -274,7 +303,8 @@ python benchmarks/bench_http.py --url http://127.0.0.1:8001 --model $M \
 | `cuda_graph_off_b{1,4,8,16}.json` | 关掉 CUDA Graph 的同口径对照（`--no-cuda-graph`） |
 | `kv_memory.json` | naive 预分配 vs paged 的 KV 显存 |
 | `ablation.json` | Triton + CUDA Graph 消融（batch=8，三行） |
-| `quant_fp16.json` / `quant_w4a16.json` / `quant.json` | 量化精度与速度（含 8×32 输出 id） |
+| `quant_fp16.json` / `quant_w4a16.json` / `quant.json` | 量化精度与速度（含 8×32 输出 id，Phase 8 后开图口径） |
+| `quant_fp16_no_graph.json` / `quant_w4a16_no_graph.json` | 关 CUDA Graph 的同口径对照（`--no-cuda-graph`） |
 | `http.json` | MiniServe HTTP 并发曲线（Phase 8，含 CUDA Graph） |
 | `http_no_cuda_graph.json` | MiniServe HTTP 并发曲线（关 CUDA Graph 对照） |
 | `http_vllm.json` | vLLM（默认，含 CUDA Graph）HTTP 并发曲线 |

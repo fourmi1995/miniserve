@@ -138,13 +138,21 @@ Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索�
 |---|---|---|
 | 权重张量总量 | 3.09 GB | 1.61 GB |
 | 其中量化层 | — | qweight+scales 644 MB（112 层） |
-| 显存 peak alloc（加载 + 评测） | 3796 MB | 1964 MB（**−48%**） |
-| load 耗时（冷缓存，波动大） | 1.5 s | 11.9 s |
+| 显存 peak alloc（加载 + 评测，含图） | 3814 MB | 1982 MB（**−48%**） |
 | perplexity（固定中文文本） | 30.19 | 37.35（**+23.7%**） |
 | 8×32 tok 贪心一致 | — | 0/8 序列、40/256 token |
-| TTFT（batch=8） | 33.5 ms | 102.7 ms |
-| TPOT（batch=8） | 37.5 ms | 41.3 ms |
-| 吞吐（batch=8 并发） | 214.0 tok/s | 185.0 tok/s（−13.6%） |
+| TTFT（batch=8，含图） | 35.7 ms | 93.9 ms |
+| TPOT（batch=8，含图） | **6.95 ms** | 11.42 ms |
+| 吞吐（batch=8 并发，含图） | **992.5 tok/s** | 557.6 tok/s（−43.8%） |
+
+**CUDA Graph 开关四格对照**（同机同脚本，先开后关；图开关不改输出，两组 `outputs` 逐字节一致）：
+
+| 配置 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) |
+|---|---|---|---|
+| fp16，关图 | 34.37 | 37.40 | 214.35 |
+| fp16，开图 | 35.74 | **6.95** | **992.54** |
+| w4a16，关图 | 105.77 | 41.34 | 184.48 |
+| w4a16，开图 | 93.88 | **11.42** | **557.58** |
 
 **诚实结论（写在 README 里，不粉饰）**：
 
@@ -154,19 +162,20 @@ Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索�
   把 group_size 降到 64/32 仍为 +22.8% / +17.6%；把 o_proj/down_proj 保留 fp16 能降到 +12.3%。
   → 这不是实现 bug，而是 **4bit 对称 RTN（无零点、无 Hessian 校准）的精度极限**，
   真正的 GPTQ/AWQ 用校准数据做误差补偿才能把损失压到个位数百分比。
-- **速度没有变快（185.0 vs 214.0 tok/s，−13.6%）**：1.5B 的 batch=8 decode 在这个实现里
-  还没跑到「纯权重带宽受限」——kernel launch 与 attention 的 fp32 物化占比更大；
-  量化 kernel 每次还要多做一次解包 + 乘 scale，所以略慢。要看到量化提速，
-  需要更深的 batch / 更长的 context，或配合 CUDA Graph（Phase 8 后 fp16 的 TPOT 已到 7ms，
-  量化 GEMM 的解包开销会成为相对更大的那一项）。
-- **量化后 TTFT 反而涨了 3×（102.7 vs 33.5 ms）**：Phase 7 把 prefill 的 attention
-  提速之后，prefill 的时间就几乎全落在量化 GEMM 上，而 `w4a16_linear` 是
-  「kernel 内解包 + 乘 scale + `tl.dot`」的朴素实现，解包那几步的算术开销在
-  compute-bound 的 prefill 上被放大。这说明**量化只对 memory-bound 的 decode 有利**，
-  对 compute-bound 的 prefill 需要更讲究的 kernel（预解包到 smem / 用 int4 tensor core）。
+- **量化模型也能走 CUDA Graph**：`w4a16_linear` 是 Triton kernel，形状在捕获时固定为
+  `[N, K]`，按 batch size 分别捕图即可。w4a16 TPOT 41.3 → **11.4 ms（3.62×）**，
+  吞吐 184.5 → **557.6 tok/s（3.02×）**。
+- **但开图后 fp16 反而比 W4A16 快 1.64×**（6.95 vs 11.42 ms）：关图时两者都在等 CPU
+  （只差 0.13×）；图消掉 CPU 开销后，比的是 kernel 效率而非权重体积 —— fp16 走 cuBLAS
+  tensor core，`w4a16_linear` 每层多出解包 + 乘 scale，decode 反而更慢。
+  **量化只对 memory-bound 有利，但要兑现这个优势需要「解包几乎免费」的 kernel**
+  （smem 预算 / int4 tensor core / cutlass）。这正好是对此前推测的反面证据。
+- **量化后 TTFT 反而慢 2.6×（93.9 vs 35.7 ms）**：prefill 是 compute-bound，
+  朴素 w4a16 kernel 的解包开销在 prefill 上更明显。
 - **显存没有降那么多**：`embed_tokens` + `lm_head`（Qwen2.5-1.5B 的 vocab 151936×1536）
   是 fp16、没量化，占 890 MB；量化层只有 644 MB。如果连这两层也量化，
   总权重才能到 ~1.0 GB。
+- **load_s 波动大**（fp16 1.6~7.2s、w4a16 0.6~11.9s，冷缓存），不要当结论。
 
 → **下一步如果要把量化故事讲完**：换 GPTQ 式校准（Hessian / 逐层重建），或改成
 per-group 非对称（带 zero-point），这两条都在 `docs/plan.md` 的可选项里。
@@ -220,6 +229,11 @@ CPU 侧要 30ms+，GPU 反而在等 CPU。
   （原来每条 seq 一次 `.item()`）。
 - `EngineConfig.use_cuda_graph` 默认开启（CUDA + Triton 时）；`--no-cuda-graph` 可关图做消融。
   捕获/初始化失败会逐 batch 降级回 eager，不会让服务起不来。
+- **W4A16 量化路径也支持**：`w4a16_linear` 的 Triton kernel 形状 `[N, K]` 在捕获时固定
+  （按 batch size 分别捕图），图开关不改输出。实测 w4a16 TPOT 41.3 → **11.4 ms（3.62×）**、
+  吞吐 184.5 → **557.6 tok/s（3.02×）**；但开图后 fp16（6.95 ms）比 w4a16（11.42 ms）
+  快 1.64×，因为 fp16 走 cuBLAS tensor core、w4a16 每层多出解包开销（详见
+  [W4A16 量化](#w4a16-权重量化phase-5) 一节）。
 
 **实测**（3080Ti，1.5B fp16，同脚本开/关图对比）：
 
@@ -408,7 +422,7 @@ miniserve/
 │   ├── test_ops.py            # Triton 算子数值对齐（7 用例，需 GPU）
 │   ├── test_quant.py          # 量化打包 / 精度 / Triton GEMM（6 用例）
 │   ├── test_server.py         # FastAPI / SSE / 并发批处理（4 用例）
-│   └── test_cuda_graph.py     # Phase 8：捕获/重放与 eager 一致（4 用例，需 GPU）
+│   └── test_cuda_graph.py     # Phase 8：捕获/重放与 eager 一致（5 用例，需 GPU）
 └── docs/
     ├── plan.md                # 完整项目计划
     ├── design.md              # 各阶段设计取舍、踩坑与已知不足
@@ -445,11 +459,15 @@ python benchmarks/bench_engine.py --backend miniserve-cb --model <模型路径> 
 python benchmarks/bench_ablation.py --model <模型路径>
 python scripts/quantize_w4a16.py --model <fp16 模型路径> --out <w4a16 输出目录>
 python benchmarks/bench_quant.py --tag fp16  --out benchmarks/results/quant_fp16.json
+python benchmarks/bench_quant.py --tag fp16  --no-cuda-graph \
+    --out benchmarks/results/quant_fp16_no_graph.json
 python benchmarks/bench_quant.py --tag w4a16 --quant-dir <w4a16 输出目录> \
     --out benchmarks/results/quant_w4a16.json
+python benchmarks/bench_quant.py --tag w4a16 --quant-dir <w4a16 输出目录> \
+    --no-cuda-graph --out benchmarks/results/quant_w4a16_no_graph.json
 python benchmarks/bench_quant.py --compare
 
-# 5) 全部测试（GPU 上 50 passed；纯 CPU 上 39 passed / 12 skipped）
+# 5) 全部测试（GPU 上 51 passed；纯 CPU 上 39 passed / 12 skipped）
 pytest tests/ -q
 
 # 6) 起服务 + HTTP 并发曲线（--no-cuda-graph 可关图）

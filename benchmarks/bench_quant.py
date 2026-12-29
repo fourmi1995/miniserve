@@ -5,6 +5,9 @@
     python benchmarks/bench_quant.py --tag w4a16 --out benchmarks/results/quant_w4a16.json
     python benchmarks/bench_quant.py --compare           # 合并两个 json 出表
 
+Phase 8：默认开 decode CUDA Graph；`--no-cuda-graph` 可关图做四格对照
+（quant_fp16{,_no_graph}.json / quant_w4a16{,_no_graph}.json）。
+
 原因：同一个进程里先后加载 fp16 与量化模型，PyTorch 的缓存分配器会把上一轮的
 块留在显存里，`max_memory_allocated` 的峰值就不准（实测 w4a16 会虚报到 5.4GB）。
 分进程才能拿到干净的峰值。
@@ -92,9 +95,9 @@ def main():
                 continue
             d = json.loads(p.read_text(encoding="utf-8"))
             payload[f"{d['tag']}_no_graph"] = {k: v for k, v in d.items() if k != "outputs"}
-            if d["tag"] in payload:
-                same = sum(1 for a, b in zip(d["outputs"], payload[d["tag"]]["outputs"]) if a == b)
-                payload[f"{d['tag']}_graph_off_keeps_outputs"] = f"{same}/{len(d['outputs'])}"
+            base = fp16 if d["tag"] == "fp16" else w4
+            same = sum(1 for a, b in zip(d["outputs"], base["outputs"]) if a == b)
+            payload[f"{d['tag']}_graph_off_keeps_outputs"] = f"{same}/{len(base['outputs'])}"
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         (res_dir / "quant.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print("wrote", res_dir / "quant.json")
