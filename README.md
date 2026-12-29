@@ -8,7 +8,8 @@
 
 > 详细路线与每阶段的验收标准见 [docs/plan.md](docs/plan.md)，
 > 各阶段的设计取舍与踩坑记录见 [docs/design.md](docs/design.md)，
-> 基准测法与三方对照数据见 [docs/benchmark.md](docs/benchmark.md)。
+> 基准测法与三方对照数据见 [docs/benchmark.md](docs/benchmark.md)，
+> 后续待优化清单与实验日志（问题 → 改进 → 结果）见 [docs/roadmap.md](docs/roadmap.md)。
 
 ## 当前状态
 
@@ -529,12 +530,13 @@ miniserve/
 └── docs/
     ├── plan.md                # 完整项目计划
     ├── design.md              # 各阶段设计取舍、踩坑与已知不足
-    └── benchmark.md           # 基准口径、三方对照数据、复现命令
+    ├── benchmark.md           # 基准口径、三方对照数据、复现命令
+    └── roadmap.md             # 待优化清单（问题/改进/预期/验收）+ 实验日志（问题→改进→结果）
 ```
 
 Phase 0~9 全部完成（含可选项：GPTQ 校准 / int8 KV / prefix cache / 投机解码）。
-数据见 [docs/benchmark.md](docs/benchmark.md) §9；尚未收尾的缺口写在
-[docs/design.md](docs/design.md) 的「已知不足」里。
+数据见 [docs/benchmark.md](docs/benchmark.md) §9；尚未收尾的缺口与后续优化安排见
+[docs/roadmap.md](docs/roadmap.md)（历史缺口明细在 [docs/design.md](docs/design.md) 的「已知不足」里）。
 
 ## Quick start
 
