@@ -186,6 +186,9 @@ def main() -> None:
             quant_tensors[f"w4a16.{name}.qweight"] = qw.cpu()
             quant_tensors[f"w4a16.{name}.scales"] = sc.cpu()
             quantized_layers.append(name)
+            print(f"  quantized {name} ({t.shape[0]}x{t.shape[1]}) "
+                  f"[{len(quantized_layers)}/{len(hessians)}] "
+                  f"t={time.perf_counter()-t0:.1f}s", flush=True)
             del hessians[name]          # 用完即弃：8960² 的层单份就 321MB
         else:
             fp16_tensors[name] = t.detach().cpu().to(torch.float16)

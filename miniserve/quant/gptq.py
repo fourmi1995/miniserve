@@ -38,26 +38,34 @@ def _pack_int4(q: torch.Tensor) -> torch.Tensor:
 
 
 def _hinv_chol_upper(hessian: torch.Tensor, damp: float) -> torch.Tensor:
-    """Hessian → H⁻¹ 的 Cholesky 上三角因子（fp32）。
+    """Hessian → H⁻¹ 的 Cholesky 上三角因子。
 
     步骤：dampening（H += mean(diag(H))·damp·I）→ Cholesky 分解 H = L Lᵀ →
     求 H⁻¹（通过三角求解）→ 再对 H⁻¹ 做 Cholesky 得上三角 U（H⁻¹ = Uᵀ U）。
     返回 U，GPTQ 更新用的是它的行：err · U[j, j+1:]ᵀ。
+
+    精度：优先 fp32（GPU 上快一个数量级）；Cholesky 报非正定（病态 Hessian）时
+    退到 fp64 重试。注意 3080Ti 的 fp64 吞吐只有 fp32 的 1/64，所以只在必要时用。
     """
-    h = hessian.double()
-    d = torch.diagonal(h).mean().clamp(min=1e-8)
-    h = h + d * damp * torch.eye(h.shape[0], dtype=h.dtype, device=h.device)
-    # 对称化，防数值误差让 Cholesky 失败
-    h = (h + h.T) / 2
-    # H = L Lᵀ → H⁻¹ = L⁻ᵀ L⁻¹，先解 L X = I 得 X = L⁻¹
-    L = torch.linalg.cholesky(h)
-    eye = torch.eye(h.shape[0], dtype=h.dtype, device=h.device)
-    L_inv = torch.linalg.solve_triangular(L, eye, upper=False, left=True)
-    hinv = L_inv.T @ L_inv
-    hinv = (hinv + hinv.T) / 2
-    # H⁻¹ = Uᵀ U（U 上三角）；torch.linalg.cholesky 返回下三角，转置即得
-    U = torch.linalg.cholesky(hinv).T.contiguous()
-    return U.float()
+    def _factor(dtype: torch.dtype) -> torch.Tensor:
+        h = hessian.to(dtype)
+        d = torch.diagonal(h).mean().clamp(min=1e-8)
+        h = h + d * damp * torch.eye(h.shape[0], dtype=dtype, device=h.device)
+        # 对称化，防数值误差让 Cholesky 失败
+        h = (h + h.T) / 2
+        # H = L Lᵀ → H⁻¹ = L⁻ᵀ L⁻¹，先解 L X = I 得 X = L⁻¹
+        L = torch.linalg.cholesky(h)
+        eye = torch.eye(h.shape[0], dtype=dtype, device=h.device)
+        L_inv = torch.linalg.solve_triangular(L, eye, upper=False, left=True)
+        hinv = L_inv.T @ L_inv
+        hinv = (hinv + hinv.T) / 2
+        # H⁻¹ = Uᵀ U（U 上三角）；torch.linalg.cholesky 返回下三角，转置即得
+        return torch.linalg.cholesky(hinv).T.contiguous()
+
+    try:
+        return _factor(torch.float32).float()
+    except RuntimeError:
+        return _factor(torch.float64).float()
 
 
 @torch.no_grad()
