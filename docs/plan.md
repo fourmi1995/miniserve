@@ -229,7 +229,8 @@ miniserve/
 5. **「抢占怎么做？选谁抢？」** → 讲解释放 KV（recompute）与换出到 CPU（swap）的代价对比，通常抢「最新到、已有 token 最少」的。
 6. **「CUDA Graph 在连续批处理里能用吗？」** → 用静态形状桶 + padding，代价是 padding 浪费与 graph 管理复杂度；说明你选了多少个 bucket。
 7. **「split-KV 的归约在哪里做？会不会引入新的瓶颈？」** → 归约需要一个额外的 kernel 或 atomics；讲你选的是 `tokens × head × split` 的 partial buffer + 二次归约，以及 split 数的选择依据。
-8. **「你和 vLLM 差多少？差在哪？」** → 给出实测比值，然后归因：kernel 实现成熟度、调度细节（前缀缓存缺失、调度粒度）、内存分配与显存复用、没有 CUDA Graph 全覆盖。能清楚说出差距来源，比「我快」更可信。
+8. **「你和 vLLM 差多少？差在哪？」** → 给出实测比值（32 并发吞吐 1805 vs 2961 tok/s，1.64×；TPOT 10.8 vs 6.5 ms），然后归因：kernel 实现成熟度（torch.compile 算子融合）、调度粒度、没有做 CUDA Graph 全覆盖（含 prefill 的混合 step 仍 eager）。prefix cache 已补
+   （TTFT 2.97×），所以差距里这一项要说「有了但引擎级默认关」。能清楚说出差距来源，比「我快」更可信。
 9. **「如果只用 CPU 会怎样？」** → 简单谈瓶颈从带宽转成算力，以及为什么 Paged 分配在 CPU 上意义不同（更少的内核开销、更多依赖 KV 的结构布局）。
 10. **「这些优化里哪个最值得做？」** → 按你的实测收益排序回答。
 
@@ -239,11 +240,12 @@ miniserve/
 
 > **MiniServe：从零实现的 LLM 推理引擎**｜PyTorch · Triton · FastAPI，单卡 RTX 3080Ti 12GB
 >
-> - 独立实现 Qwen2.5 系列模型的 decoder 前向（RMSNorm / RoPE / GQA / SwiGLU）与自回归解码，greedy 输出与 HF Transformers **逐 token 完全对齐**。
-> - 实现 **Paged KV Cache**（block_size=16 的块分配器 + block table 间接寻址）与 **continuous batching 调度器**（chunked prefill + token budget + 抢占重算），单卡 16 并发下吞吐较 HF `generate()` 基线提升 **X×**，TTFT 降低 **Y%**。
-> - 用 Triton 手写 RMSNorm / SwiGLU / 融合 RoPE / **split-KV Flash-Decoding** kernel，decode 阶段加 CUDA Graph 捕获，单步 decode kernel 时间下降 **Z%**（kernel 级 profiling 佐证）。
-> - 实现 **W4A16 group-wise 权重量化**与 int8 KV cache，显存占用从 **A GB** 降至 **B GB**，perplexity 变化 **C%**。
-> - 提供服务化接口（OpenAI 风格 SSE 流式）与压测脚本，给出与 vLLM 在相同硬件 / 模型 / workload 下的吞吐、TTFT、TPOT、显存**四方对照数据**，并定量归因性能差距来源。
+> - 独立实现 Qwen2.5 系列模型的 decoder 前向（RMSNorm / RoPE / GQA / SwiGLU）与自回归解码，greedy 输出与 HF Transformers **逐 token 完全对齐**（fp32 20/20；fp16 差异全部落在 top1-top2 gap ≈ 0 的并列位置）。
+> - 实现 **Paged KV Cache**（block_size=16 的块分配器 + block table 间接寻址）与 **continuous batching 调度器**（chunked prefill + token budget + 抢占重算），单卡 16 并发下吞吐 **1208.6 tok/s**（串行基线 36.3 tok/s，**33×**），b16 的 TTFT 从 830.6 降到 **40.1 ms**（20.7×）。
+> - 用 Triton 手写 RMSNorm / SwiGLU / 融合 RoPE / **split-KV Flash-Decoding** / varlen prefill attention kernel，decode 阶段按 batch size 1..32 捕获 **CUDA Graph**，TPOT 38.4 → **7.54 ms**（5.1×，b16；b8 7.08 ms），16 并发吞吐 271 → 1208.6 tok/s。
+> - 实现 **W4A16 group-wise 权重量化**（Triton 反量化 GEMM，decode 达 fp16 cuBLAS 的 2.1~2.6×）+ **GPTQ 校准**（perplexity 30.19 → 30.64，**+1.47%**）+ **int8 KV cache**（KV 池 224 → 114 MB），显存占用 3814 → **1982 MB（−48%）**，TPOT 7.05 → **5.22 ms**（W4A16 反超 fp16 1.35×）。
+> - 提供服务化接口（OpenAI 风格 SSE 流式）与压测脚本，给出与 vLLM 在相同硬件 / 模型 / workload 下的吞吐、TTFT、TPOT、显存**四方对照数据**（32 并发吞吐 1805 vs vLLM eager 751 / vLLM 默认 2961 tok/s），并定量归因性能差距来源。
+> - 附带实现 prefix cache（共享前缀 TTFT 91.9 → 30.9 ms）与贪心投机解码（接受率 0.60~0.71，与 target 贪心逐位一致）。
 
 ---
 
@@ -266,9 +268,9 @@ miniserve/
 - [x] Phase 2：Paged KV，显存账本四栏，碎片对比实验
 - [x] Phase 3：continuous batching + chunked prefill，吞吐对照表
 - [x] Phase 4：≥3 个 kernel 优化 + 单变量消融数据
-- [x] Phase 5：W4A16（int8 KV 未做）+ 显存/精度/速度三张表
+- [x] Phase 5：W4A16 + 显存/精度/速度三张表（int8 KV 与 GPTQ 在 Phase 9 已补齐）
 - [x] Phase 6：SSE 服务 + 三方对照 + README/design.md/已知不足
-- [x] Phase 7（可选）：varlen prefill attention kernel（GPU 实测数据待补）
+- [x] Phase 7（可选）：varlen prefill attention kernel（GPU 实测：b16 TTFT 830.6 → 40.1 ms，20.7×）
 - [x] Phase 8（可选）：decode CUDA Graph（按 batch size 1..32 各捕获一张图；TPOT 34→6ms，W4A16 路径也支持）
 - [x] Phase 9（可选）：prefix cache / int8 KV cache / GPTQ 校准 / speculative decoding
       —— 全部落地并在 3080Ti 实测（数据见 `docs/benchmark.md` §9）

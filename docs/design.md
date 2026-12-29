@@ -1153,6 +1153,15 @@ Phase 7 追加 `test_paged_varlen_attn_matches_torch`（混合 prefill/decode、
 **W4A16 量化路径 + CUDA Graph**（`w4a16_linear` 也能被捕获，与量化 eager 输出一致、
 且与 fp16 输出不同）。
 
-**当前结果**：GPU（3080Ti）上 **51 passed**（另有 1 例 CPU 计时对比测试在共享机器上偶发失败，
-与基线 commit 行为一致；`--deselect` 后 51 passed）；纯 CPU 上 **39 passed / 12 skipped**
-（Triton 与 CUDA Graph 用例整份跳过）。
+`tests/test_prefix_cache.py`（Phase 9，7 个用例）：块引用计数（共享块 retain/release
+才回池）、`register_prefix` 只登已写满的完整块、`match_prefix` 命中/不命中、
+块回池后 index 保留（可 revive）、块被 `allocate()` 重写前 `on_allocate` 清条目、
+端到端 greedy 与关 prefix cache 输出一致、同前缀并发请求的峰值块占用更低。
+
+`tests/test_speculative.py`（Phase 9，4 个用例）：draft==target 时全接受（α=1.0 且
+`tokens_per_target_forward>1.5`）且输出与 target 贪心一致；扰动 draft 后拒绝路径的输出
+仍与 target 贪心逐位一致；`truncate()` 回滚块表与 `seq_len`；γ=1 退化仍一致。
+
+**当前结果**（Phase 9 完成后）：GPU（3080Ti）上 **62 passed / 1 deselected**
+（deselect 的是 `test_concurrent_throughput_beats_serial`，CPU 计时对比在共享机器上不稳定）；
+纯 CPU 上 **50 passed / 13 skipped**（Triton、CUDA Graph、int8 KV kernel 等 GPU 用例整份跳过）。

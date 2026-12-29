@@ -491,22 +491,30 @@ miniserve/
 │   │   ├── sequence.py        # Sequence 状态机（统一 token 视图 + recompute）
 │   │   ├── scheduler.py       # token budget / chunked prefill / 抢占
 │   │   ├── cuda_graph.py      # Phase 8：CudaGraphRunner（按 batch size 捕获/重放）
+│   │   ├── speculative.py     # Phase 9：SpeculativeDecoder（draft 猜 + target 验证）
 │   │   ├── outputs.py         # GenerationOutput / StepResult
 │   │   └── engine.py          # Phase 3 continuous batching LLMEngine
 │   ├── quant/
 │   │   ├── w4a16.py           # 量化打包/解包/反量化
-│   │   └── kernel.py          # Triton 反量化 GEMM（w4a16_linear）
+│   │   ├── gptq.py            # Phase 9：GPTQ（Hessian 逆 Cholesky 误差补偿）
+│   │   ├── kernel.py          # Triton 反量化 GEMM（w4a16_linear）
+│   │   └── csrc/
+│   │       └── w4a16_gemm.cu  # int4 tensor core（mma.sync）探索原型，未接入引擎
 │   └── server/                # Phase 6 FastAPI + SSE
 │       ├── runner.py          # 引擎独占线程 + 请求队列
 │       └── api.py             # /v1/chat/completions（SSE）、/health、/v1/models
 ├── scripts/
-│   └── quantize_w4a16.py      # 离线量化脚本：生成 w4a16.safetensors + meta
+│   ├── quantize_w4a16.py      # 离线量化脚本：RTN → w4a16.safetensors + meta
+│   └── gptq_calibrate.py      # Phase 9：GPTQ 校准 → 与 RTN 同格式的目录
 ├── benchmarks/
 │   ├── workload.py            # 固定 20 条中文 prompt，短/中/长三层
 │   ├── bench_engine.py        # 统一计分板：hf / miniserve / miniserve-cb（--no-cuda-graph 可关图）
 │   ├── bench_kv_memory.py     # naive vs paged 的 KV 显存实测
 │   ├── bench_ablation.py      # Triton + CUDA Graph 消融（all_torch / all_triton_eager / all_triton_graph）
-│   ├── bench_quant.py         # fp16 vs w4a16（ppl / 一致率 / 显存 / 吞吐，需分进程）
+│   ├── bench_quant.py         # fp16 vs w4a16（ppl / 一致率 / 显存 / 吞吐，需分进程；--kv-dtype int8）
+│   ├── bench_prefix_cache.py  # Phase 9：共享前缀的 TTFT / 块占用 / 输出一致性
+│   ├── bench_speculative.py   # Phase 9：投机解码 α / 加速比 / 与基线逐位一致率
+│   ├── bench_w4a16_kernel.py  # 单 kernel 微基准（4 个层形状 × M=1..512，CUDA Graph 计时）
 │   └── bench_http.py          # HTTP 并发曲线（httpx + SSE）
 ├── tests/
 │   ├── test_correctness.py    # 与 HF 的逐 logits / 逐 token 对齐
@@ -514,16 +522,19 @@ miniserve/
 │   ├── test_continuous_batching.py  # 调度 / 抢占 / 混批（14 用例）
 │   ├── test_ops.py            # Triton 算子数值对齐（7 用例，需 GPU）
 │   ├── test_quant.py          # 量化打包 / 精度 / Triton GEMM（6 用例）
+│   ├── test_prefix_cache.py   # Phase 9：块共享 / 引用计数 / 峰值块占用（7 用例）
 │   ├── test_server.py         # FastAPI / SSE / 并发批处理（4 用例）
-│   └── test_cuda_graph.py     # Phase 8：捕获/重放与 eager 一致（5 用例，需 GPU）
+│   ├── test_cuda_graph.py     # Phase 8：捕获/重放与 eager 一致（5 用例，需 GPU）
+│   └── test_speculative.py    # Phase 9：投机解码与 target 贪心逐位一致（4 用例）
 └── docs/
     ├── plan.md                # 完整项目计划
     ├── design.md              # 各阶段设计取舍、踩坑与已知不足
     └── benchmark.md           # 基准口径、三方对照数据、复现命令
 ```
 
-Phase 6 / 7 / 8 已完成。后续可选：prefix cache、GPTQ 校准、int8 KV cache、
-speculative decoding。
+Phase 0~9 全部完成（含可选项：GPTQ 校准 / int8 KV / prefix cache / 投机解码）。
+数据见 [docs/benchmark.md](docs/benchmark.md) §9；尚未收尾的缺口写在
+[docs/design.md](docs/design.md) 的「已知不足」里。
 
 ## Quick start
 
