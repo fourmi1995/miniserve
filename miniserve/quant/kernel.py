@@ -15,14 +15,22 @@ Kernel v2（Phase 8.5）相对 v1 的三处改动
 ----------------------------------------
 v1 是「按 k 元素取 int32」（每个 int32 被重复读 8 次、每次还要带 mask 的 gather）
 + 按元素 gather scale + 固定 16×16×32 tile。v2：
-1. **按 int32 读取**：`qw` tile 形状 [BLOCK_N, BLOCK_K//8]，每个 int32 只读一次，
-   行内连续 → 可向量化（16B 事务）；再用 `[BN, BK8, 8]` 的 3D 张量把 8 个 nibble
-   在寄存器里展开、reshape 回 [BN, BK]（行主序展开顺序 = `k = 8*i + j`，与打包一致）。
+1. **按 int32 读取 + `tl.interleave` 树解包**：`qw` tile 形状 [BLOCK_N, BLOCK_K//8]，
+   每个 int32 只读一次；然后对 8 个 nibble 用 `((qw << s) >> 28)` 做算术右移符号扩展
+   （`int32 >>` 是算术移位，负数自动补 1），再 3 层 `tl.interleave` 把
+   「8 个 [BN, BK/8] 交错」拼成 [BN, BK]。**不要用 3D reshape**：实测 reshape 版
+   （`qw[:, :, None] >> shift`）比 interleave 慢 2.4×（gate_up M=8：98µs vs 41µs），
+   因为 3D 张量会打散 tl.dot 期望的连续布局。
 2. **按 group 取 scale**：`BLOCK_K` 整除 `GROUP_SIZE` 时一个 k-tile 只属于一个 group，
    scale 退化成 `[BLOCK_N]` 的一维向量（每步一次小 load），不再逐元素查表。
-3. **tile 按 M 选型**：decode（M≤16）用 16×64×64 的窄 tile 保证并行度（N 方向切块），
-   prefill 用 64×64×64 的方 tile 吃更多算力；`bias` 直接融进 epilogue
-   （省每个 qkv 层一次 `x + bias` kernel）。
+3. **tile 按 M 选型 + 融 bias**：`bias` 直接融进 epilogue（省每个 qkv 层一次加法 kernel）。
+   tile 选型来自 3080Ti 上的实测 sweep（gate_up 17920×1536）：
+     M≤32  → (16, 128, 128) 或 (16, 64, 128)
+     M=64  → (64, 64, 64)
+     M≥128 → (64, 64, 64)
+   实测（v2 interleave，gate_up 形状）：M=1 35µs vs fp16 cuBLAS 70µs（2.0×）；
+   M=8 37µs vs 84µs（2.3×）；M=32 50µs vs 104µs（2.1×）；M≥128 时两者接近
+   （prefill 是 compute-bound，fp16 的 tensor core 效率略胜）。
 
 调用方式
 --------
@@ -51,7 +59,7 @@ except Exception:  # noqa: BLE001
 
 _TRITON_ON = True
 
-# 微基准/调优用：设置 (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) 覆盖自动选型
+# 微基准/调优用：设置 (BLOCK_M, BLOCK_N, BLOCK_K[, num_warps[, num_stages]]) 覆盖自动选型
 _TILE_OVERRIDE: Optional[Tuple[int, ...]] = None
 
 
@@ -82,7 +90,6 @@ if TRITON_AVAILABLE:
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = tl.arange(0, BLOCK_K)
         rk8 = tl.arange(0, BLOCK_K // 8)          # 每个 int32 覆盖 8 个 int4
-        shift = (tl.arange(0, 8) * 4)[None, None, :]   # [1, 1, 8]
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         # BLOCK_K 整除 GROUP_SIZE（调用方保证）→ 每个 k-tile 只在一个 group 内
@@ -98,16 +105,27 @@ if TRITON_AVAILABLE:
                 QW + rn[:, None] * stride_qwn + (k0 // 8 + rk8)[None, :] * stride_qwk,
                 mask=rn[:, None] < N, other=0,
             )                                              # int32 [BN, BK/8]
-            # 寄存器里解包成 3D [BN, BK/8, 8]，再按行主序 reshape 回 [BN, BK]
-            v = (qw[:, :, None] >> shift) & 0xF            # 无符号 nibble
-            v = tl.where(v >= 8, v - 16, v).to(tl.float32)  # 4bit 补码 → 有符号
+            # 8 个 nibble 各自算术右移做符号扩展（int32 >> 是算术移位：负数高位补 1）。
+            # 左移 s 位把目标 nibble 移到最高位，再 >> 28 落到 [-8, 7]。
+            v0 = ((qw << 28) >> 28).to(tl.float16)
+            v1 = ((qw << 24) >> 28).to(tl.float16)
+            v2 = ((qw << 20) >> 28).to(tl.float16)
+            v3 = ((qw << 16) >> 28).to(tl.float16)
+            v4 = ((qw << 12) >> 28).to(tl.float16)
+            v5 = ((qw << 8) >> 28).to(tl.float16)
+            v6 = ((qw << 4) >> 28).to(tl.float16)
+            v7 = (qw >> 28).to(tl.float16)
+            # 3 层 interleave 把 8 个 [BN, BK/8] 交错成 [BN, BK]（nibble 顺序 0..7）
+            a = tl.interleave(tl.interleave(v0, v4), tl.interleave(v2, v6))
+            b = tl.interleave(tl.interleave(v1, v5), tl.interleave(v3, v7))
+            v = tl.interleave(a, b)                        # fp16 [BN, BK]
 
             # ---- scale：同 group → 只需一维 [BLOCK_N] ----
             s = tl.load(
                 SCALES + rn * stride_sn + (k0 // GROUP_SIZE) * stride_sg,
                 mask=rn < N, other=0.0,
-            ).to(tl.float32)
-            w = (v * s[:, None, None]).to(tl.float16).reshape(BLOCK_N, BLOCK_K)
+            ).to(tl.float16)
+            w = v * s[:, None]
 
             acc += tl.dot(x, tl.trans(w))
 
@@ -125,8 +143,11 @@ if TRITON_AVAILABLE:
 def _pick_tile(m: int, k: int, group_size: int) -> Optional[Tuple[int, int, int, int, int]]:
     """选 (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)。
 
-    BLOCK_K 必须同时整除 K 与 group_size（scale 才能按 group 取向量）。
-    decode（M 小）时 M 方向只有 1 个 tile，靠 N 方向切块铺满 SM。
+    数值来自 3080Ti 上的实测 sweep（gate_up / qkv / o_proj / down_proj × M=1..512）：
+    - BLOCK_K 必须同时整除 K 与 group_size（scale 才能按 group 取向量）；
+      K=1536 与 8960 都能被 128 整除，group_size=128 时优先 128。
+    - BLOCK_N 按 N 是否够大切：小 N 时 N 方向 tile 数太少，用窄一点的 BLOCK_N
+      保证 grid 铺满 SM（例如 down_proj 的 N=1536）。
     """
     if _TILE_OVERRIDE is not None:
         t = tuple(_TILE_OVERRIDE)
@@ -134,16 +155,19 @@ def _pick_tile(m: int, k: int, group_size: int) -> Optional[Tuple[int, int, int,
             return (t[0], t[1], t[2], 4, 2)
         return (t[0], t[1], t[2], t[3], t[4] if len(t) > 4 else 2)
 
-    for bk in (64, 32, 16):
-        if k % bk == 0 and group_size % bk == 0:
-            break
+    if k % 128 == 0 and group_size % 128 == 0:
+        bk = 128
+    elif k % 64 == 0 and group_size % 64 == 0:
+        bk = 64
+    elif k % 32 == 0 and group_size % 32 == 0:
+        bk = 32
     else:
         return None                                   # 不满足整除 → 走 torch 回退
     if m <= 16:
         return (16, 64, bk, 4, 2)
-    if m <= 64:
+    if m <= 32:
         return (32, 64, bk, 4, 2)
-    return (64, 64, bk, 4, 2)
+    return (64, 64, 64 if bk == 128 else bk, 4, 2)
 
 
 def w4a16_linear(
