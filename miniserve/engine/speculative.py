@@ -92,38 +92,46 @@ class SpeculativeDecoder:
         # 每次都是 eager 逐层 launch（~11ms/次），这部分开销比省下的 target
         # 前向还贵（所以第一版加速比只有 0.56）。draft 只有 batch=1，捕一张图
         # 就够（CudaGraphRunner 按 batch size 建图，1..N 各一张，这里 N=1）。
-        self.draft_runner = None
+        # target 的单 token 前向（纠正 / 奖励 token 那一步）也走图：同样是 batch=1。
+        # 一个 prompt 16 token 里 target 要跑 ~8 次单 token 前向（每次 ~11ms eager，
+        # 走图后 ~5ms）—— 这部分省下来和 draft 省下来的是同一个量级。
+        self.target_runner = None
         if use_cuda_graph and torch.cuda.is_available() and self.device.type == "cuda":
             from ..model import ops
 
             if ops.triton_enabled():
                 from .cuda_graph import CudaGraphRunner
 
-                max_blocks = min(getattr(draft_pool, "num_blocks", 256), 256)
-                try:
-                    self.draft_runner = CudaGraphRunner(
-                        draft_model, draft_pool, max_batch=1, max_blocks=max_blocks
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[speculative] draft CUDA Graph 初始化失败，退回 eager: {exc!r}")
-                    self.draft_runner = None
+                for attr, model, pool in (("draft_runner", draft_model, draft_pool),
+                                          ("target_runner", target_model, target_pool)):
+                    max_blocks = min(getattr(pool, "num_blocks", 256), 256)
+                    try:
+                        setattr(self, attr, CudaGraphRunner(
+                            model, pool, max_batch=1, max_blocks=max_blocks
+                        ))
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[speculative] {attr} 初始化失败，退回 eager: {exc!r}")
 
     def _tok(self, ids: List[int]) -> torch.Tensor:
         return torch.tensor([ids], dtype=torch.long, device=self.device)
 
     def _draft_step(self, tok: int, pos: int, cache) -> torch.Tensor:
-        """draft 对单个 token 做一次前向，返回 [vocab] 的 next-token logits。
+        """draft 对单个 token 做一次前向，返回 [vocab] 的 next-token logits。"""
+        return self._single_step(self.draft, self.draft_runner, tok, pos, cache)
 
-        有图走图（一次 cudaGraphLaunch），没图退回 eager。两条路径都要求
-        `cache.seq_len == pos`（即这个 token 将被写到第 pos 个槽位）。
+    @staticmethod
+    def _single_step(model, runner, tok: int, pos: int, cache) -> torch.Tensor:
+        """单个 token 前向（有图走图、没图 eager），返回 [vocab] logits。
+
+        两条路径都要求 `cache.seq_len == pos`（这个 token 会被写到第 pos 槽位）。
         """
-        if self.draft_runner is not None:
+        if runner is not None:
             # replay 返回的是静态输出 buffer 的视图，下一次 replay 会覆写它 ——
             # 这里 clone 一份（vocab 0.3MB，拷贝 ~2µs）免得调用方拿着悬空引用。
-            return self.draft_runner.replay([tok], [pos], [cache])[0].clone()
-        return self.draft.forward(
-            self._tok([tok]), cache=cache, is_prefill=False, past_len=pos
-        )[0, -1]
+            return runner.replay([tok], [pos], [cache])[0].clone()
+        device = model.device
+        ids = torch.tensor([[tok]], dtype=torch.long, device=device)
+        return model.forward(ids, cache=cache, is_prefill=False, past_len=pos)[0, -1]
 
     @torch.no_grad()
     def generate(self, prompt_ids: List[int], max_new_tokens: int = 64,
@@ -206,9 +214,9 @@ class SpeculativeDecoder:
                 pending = new_tokens[accepted] if len(new_tokens) > accepted else None
                 if pending is not None:
                     # 纠正/奖励 token 还没进任何一方的 cache：各补一次单 token 前向
-                    t_logits = self.target.forward(
-                        self._tok([pending]), cache=t_cache, is_prefill=False, past_len=confirmed
-                    )[0, -1]
+                    t_logits = self._single_step(
+                        self.target, self.target_runner, pending, confirmed, t_cache
+                    )
                     d_logits = self._draft_step(pending, confirmed, d_cache)
                     stats.num_target_forwards += 1
                     stats.num_draft_forwards += 1
