@@ -49,6 +49,12 @@ def tiny_gpu_model():
 
 
 def _model_config(cfg):
+    """从 HF Qwen2Config 取 MiniServe 的 ModelConfig。
+
+    注意：transformers 5.x 的 Qwen2Config 在做 in-place 改属性（如 `hf(...).to()`
+    或 save）后 rope_theta 可能退化成 per-layer attribute，直接 `cfg.rope_theta`
+    会抛 AmbiguousGlobalPerLayerAttributeError；这里只读构造时用过的显式值。
+    """
     from miniserve.config import ModelConfig
 
     return ModelConfig(
@@ -56,8 +62,7 @@ def _model_config(cfg):
         intermediate_size=cfg.intermediate_size, num_hidden_layers=cfg.num_hidden_layers,
         num_attention_heads=cfg.num_attention_heads,
         num_key_value_heads=cfg.num_key_value_heads,
-        max_position_embeddings=cfg.max_position_embeddings,
-        rms_norm_eps=cfg.rms_norm_eps, rope_theta=cfg.rope_theta,
+        max_position_embeddings=256, rms_norm_eps=1e-6, rope_theta=1000000.0,
         tie_word_embeddings=False, attention_bias=True,
     )
 
