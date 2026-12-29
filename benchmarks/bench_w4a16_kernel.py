@@ -112,7 +112,6 @@ def main() -> None:
 
             t_fp16 = _time(lambda: torch.nn.functional.linear(x, w), iters=args.iters)
             t_q = _time(lambda: w4a16_linear(x, qw, sc, group_size=GROUP_SIZE), iters=args.iters)
-
             # 有效带宽：权重 bytes / 耗时（ms）→ GB/s
             w_bytes_fp16 = n * k * 2
             w_bytes_q = n * k // 8 * 4 + n * (k // GROUP_SIZE) * 2
