@@ -322,6 +322,7 @@ class Qwen2ForCausalLM:
         caches: list[KVCacheProtocol],    # 每个 sequence 自己的 KV cache
         last_indices: list[int],          # 每个 sequence 最后一个 token 在 T 维的索引
         static_decode: Optional[dict] = None,
+        static_varlen: Optional[dict] = None,
     ) -> torch.Tensor:
         """一次前向处理同一 step 里的多条 sequence（变长）。返回 [N, vocab] 的 logits。
 
@@ -341,6 +342,12 @@ class Qwen2ForCausalLM:
         全部用静态张量（embedding 读 input_ids、RoPE 读 positions 都是张量），
         因此整段前向可以被 CUDA Graph 捕获并在 replay 时只换 buffer 内容。
         seq_len 的推进也不在这里做（replay 不重跑 Python），由 runner 负责。
+
+        `static_varlen`：投机解码「一次验证 γ 个 token」的静态路径（1 条 seq，q_len=γ，
+        走 `paged_varlen_attn`）。键为 block_tables [1, max_blocks] int32、seq_lens [1]
+        int32、write_block [T] int64、write_slot [T] int64、cu_seqlens [2] int32、
+        pos_t [T] int32。同样不读 c.seq_len、不申请块、不新建索引张量；返回全部 T 个
+        位置的 logits（验证步要逐位比对，不按 last_indices gather）。
         """
         cfg = self.config
         w = self.weights
@@ -370,8 +377,12 @@ class Qwen2ForCausalLM:
             and ops.triton_enabled()
             and hidden.is_cuda
         )
-        use_flash = fast_path_ok and (static_decode is not None or all_decode_1tok)
-        use_varlen = fast_path_ok and static_decode is None and not all_decode_1tok
+        use_flash = fast_path_ok and (
+            static_decode is not None or (static_varlen is None and all_decode_1tok)
+        )
+        use_varlen = fast_path_ok and static_decode is None and (
+            static_varlen is not None or not all_decode_1tok
+        )
 
         # 两条路径都需要「本 step 写入后的 seq_len」（seq_len 只在最后一层推进）。
         # static_decode 时下面的值只被使用一部分（seq_ends 不会用到），pre_lens 读
@@ -390,6 +401,17 @@ class Qwen2ForCausalLM:
             write_block = static_decode["write_block"]
             write_slot = static_decode["write_slot"]
             static_max_blocks = static_decode["max_blocks"]
+        elif static_varlen is not None:
+            # 静态 varlen 路径（投机解码的「一次验证 γ 个 token」CUDA Graph）：
+            # 块表 / 长度 / 写入位置 / positions / cu_seqlens 全是 runner 预建好的张量。
+            pool = caches[0].pool
+            block_size = pool.block_size
+            bt = static_varlen["block_tables"]
+            lens = static_varlen["seq_lens"]
+            write_block_t = static_varlen["write_block"]
+            write_slot_t = static_varlen["write_slot"]
+            pos_t = static_varlen["pos_t"]
+            cu_t = static_varlen["cu_seqlens"]
         elif use_flash or use_varlen:
             # 循环外一次性把块申请好、把块表/长度搬上 GPU —— 否则 28 层每层都要
             # torch.tensor(list) 触发 host->device 同步，把 kernel 收益全吃掉。
@@ -504,10 +526,11 @@ class Qwen2ForCausalLM:
             mlp_out = self._linear(ops.silu_mul(gate, up), name=layer + "mlp.down_proj")
             hidden = residual + mlp_out
 
-        if static_decode is not None:
-            # 静态路径：每条 seq 正好 1 个 token → T == N，hidden[i] 就是第 i 条 seq 的
-            # 最后一个位置，不需要 gather。seq_len 推进由 runner 在 replay 前做
-            # （replay 不重跑 Python）。
+        if static_decode is not None or static_varlen is not None:
+            # 静态路径：隐藏态本身就是每个位置的结果，不需要 gather（decode 时
+            # T == N，varlen 时验证步本来就要全部 T 个位置的 logits）。seq_len 推进
+            # 由 runner 在 replay 前/后做（replay 不重跑 Python），且捕获期不能新建
+            # device 张量（那会触发一次不可捕获的 H2D 拷贝）。
             last_hidden = hidden
         else:
             if use_flash or use_varlen:

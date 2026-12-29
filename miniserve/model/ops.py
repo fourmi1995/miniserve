@@ -614,13 +614,18 @@ def paged_varlen_attn(
 
     if q.is_cuda and _use(use_triton) and _is_pow2(block_size) and _is_pow2(head_dim):
         # 每个 token 属于第几条 sequence（全向量化，避免 T 次 Python 循环）
-        seq_indices = torch.repeat_interleave(
-            torch.arange(n_seq, device=q.device), cu[1:] - cu[:-1]
-        )
+        if n_seq == 1:
+            # 单条 seq（投机解码验证步的静态图路径）全是 0；不能走 repeat_interleave
+            # —— 它要把 repeats 求和求输出长度，会触发一次 host 同步，CUDA Graph 捕获不住。
+            sidx = torch.zeros(n_tok, dtype=torch.int32, device=q.device)
+        else:
+            seq_indices = torch.repeat_interleave(
+                torch.arange(n_seq, device=q.device), cu[1:] - cu[:-1]
+            )
+            sidx = seq_indices.to(torch.int32).contiguous()
         bt = block_tables.to(torch.int32).contiguous()
         sl = seq_lens.to(torch.int32).contiguous()
         pos = positions.to(torch.int32).contiguous()
-        sidx = seq_indices.to(torch.int32).contiguous()
         qc = q.contiguous()
         out = torch.empty_like(qc)
         is_int8 = k_scales is not None

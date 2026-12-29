@@ -183,7 +183,10 @@ class CudaGraphRunner:
         positions: List[int],
         caches: List,                      # SequenceKVCache，按 batch 顺序（len(caches)=N）
     ) -> torch.Tensor:
-        """填静态 buffer → replay → 推进 caches.seq_len → 返回静态 logits 的前 N 行。"""
+        """decode 步（每条 seq 1 个 token）的 replay。
+
+        填静态 buffer → replay → 推进 caches.seq_len → 返回静态 logits 的前 N 行。
+        """
         n = len(caches)
         g = self.graphs.get(n)
         if g is None:
@@ -230,3 +233,136 @@ class CudaGraphRunner:
         for c, end in zip(caches, seq_ends):
             c.seq_len = end
         return self.logits[:n]
+
+
+class VerifyGraphRunner:
+    """投机解码「验证步」的 CUDA Graph：1 条 seq 一次喂 L 个 token（L = γ）。
+
+    为什么单独一个类：`CudaGraphRunner` 是 decode（每条 seq 1 token）的图；
+    验证步是「1 条 seq、q_len=L、带 causal mask」的 varlen 路（`paged_varlen_attn`），
+    形状在捕获时固定（L 固定、块表宽度固定），所以可以按 L 各捕一张图。
+
+    单 token 解码那步仍走 `CudaGraphRunner`（batch=1）；这里只补「一次算 L 个」
+    那一张图 —— 否则验证步仍是 eager，28 层逐层 launch 淹掉所有投机收益
+    （实测：只开 draft+单 token 图时加速比 vs graph 基线只有 0.37）。
+
+    与 CudaGraphRunner 的静态 buffer 区别：
+      - 写 KV 是 L 个位置（write_block[L] / write_slot[L]），不是 1 个；
+      - 需要 positions[L] / cu_seqlens[2] / 每条 seq 的 seq_len（= past+L）；
+      - logits 输出 L 行（每个位置都要，逐位比对用）而非 1 行。
+    """
+
+    def __init__(self, model: Qwen2ForCausalLM, kv_pool, *, q_len: int, max_blocks: int):
+        if not torch.cuda.is_available():
+            raise RuntimeError("VerifyGraphRunner 需要 CUDA")
+        self.model = model
+        self.kv_pool = kv_pool
+        self.q_len = int(q_len)
+        self.max_blocks = int(max_blocks)
+        self.block_size = kv_pool.block_size
+        self.device = kv_pool.device
+        self.logits = torch.zeros(
+            (self.q_len, model.config.vocab_size), dtype=model.dtype, device=self.device
+        )
+        # 静态输入（device + pinned host 各一份，和 CudaGraphRunner 同套路）
+        self.input_ids = torch.zeros(self.q_len, dtype=torch.long, device=self.device)
+        self.positions = torch.zeros(self.q_len, dtype=torch.long, device=self.device)
+        self.block_tables = torch.zeros((1, self.max_blocks), dtype=torch.int32, device=self.device)
+        self.seq_lens = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self.write_block = torch.zeros(self.q_len, dtype=torch.long, device=self.device)
+        self.write_slot = torch.zeros(self.q_len, dtype=torch.long, device=self.device)
+        # 静态 varlen 路需要 po_t（每个 token 的绝对位置）与 cu_seqlens（单条 seq）
+        self.pos_t = torch.zeros(self.q_len, dtype=torch.int32, device=self.device)
+        self.cu_seqlens = torch.tensor([0, self.q_len], dtype=torch.int32, device=self.device)
+        self.input_ids_h = torch.zeros(self.q_len, dtype=torch.long, pin_memory=True)
+        self.positions_h = torch.zeros(self.q_len, dtype=torch.long, pin_memory=True)
+        self.block_tables_h = torch.zeros((1, self.max_blocks), dtype=torch.int32, pin_memory=True)
+        self.seq_lens_h = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        self.write_block_h = torch.zeros(self.q_len, dtype=torch.long, pin_memory=True)
+        self.write_slot_h = torch.zeros(self.q_len, dtype=torch.long, pin_memory=True)
+        self.pos_t_h = torch.zeros(self.q_len, dtype=torch.int32, pin_memory=True)
+
+        self._pool = torch.cuda.graph_pool_handle()
+        self._stream = torch.cuda.Stream()
+        self._capture()
+
+    def _capture(self) -> None:
+        # 捕获用的 dummy seq 属于真实 kv_pool（图里 KV 写入的地址要写死）；
+        # 块表留空 —— varlen 路从静态 buffer 读块表，不读 cache。
+        dummy = self.kv_pool.allocate_sequence()
+        stream = self._stream
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                with torch.no_grad():
+                    self._fwd(dummy)
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr, pool=self._pool, stream=stream):
+            with torch.no_grad():
+                out = self._fwd(dummy)
+            self.logits.copy_(out)
+        self.graph = gr
+
+    def _fwd(self, dummy) -> torch.Tensor:
+        """静态调用 forward_packed 的 varlen 路（不读 c.seq_len，全部来自静态 buffer）。"""
+        T = self.q_len
+        return self.model.forward_packed(
+            self.input_ids,
+            self.positions,
+            [0, T],
+            [dummy],
+            list(range(T)),
+            static_varlen={
+                "block_tables": self.block_tables,
+                "seq_lens": self.seq_lens,
+                "write_block": self.write_block,
+                "write_slot": self.write_slot,
+                "pos_t": self.pos_t,
+                "cu_seqlens": self.cu_seqlens,
+            },
+        )
+
+    def replay(self, tokens: List[int], pos0: int, cache) -> torch.Tensor:
+        """对一条 seq 的 L 个连续 token 做一次前向（验证步），返回 [L, vocab]。
+
+        `cache.seq_len` 必须等于 `pos0`（这 L 个 token 写到 pos0..pos0+L-1）。
+        返回静态输出 buffer 的视图 —— 调用方要立刻取走或 clone。
+        """
+        if len(tokens) != self.q_len:
+            raise ValueError(f"tokens 长度应为 {self.q_len}，得到 {len(tokens)}")
+        bs = self.block_size
+        end = pos0 + self.q_len
+        if end > self.max_blocks * bs:
+            raise ValueError(f"seq_len {end} 超过块表上限 {self.max_blocks * bs}")
+        need = (end + bs - 1) // bs
+        while len(cache.block_table) < need:
+            cache.block_table.append(self.kv_pool.allocator.allocate())
+        blocks = cache.block_table.as_list()
+        self.input_ids_h.copy_(torch.tensor(tokens, dtype=torch.long))
+        self.positions_h.copy_(torch.arange(pos0, end, dtype=torch.long))
+        self.block_tables_h.copy_(
+            torch.tensor([blocks[: self.max_blocks] + [0] * max(0, self.max_blocks - len(blocks))],
+                         dtype=torch.int32)
+        )
+        self.seq_lens_h.fill_(end)
+        wb, ws = [], []
+        for p in range(pos0, end):
+            wb.append(blocks[p // bs])
+            ws.append(p % bs)
+        self.write_block_h.copy_(torch.tensor(wb, dtype=torch.long))
+        self.write_slot_h.copy_(torch.tensor(ws, dtype=torch.long))
+        self.pos_t_h.copy_(torch.arange(pos0, end, dtype=torch.int32))
+
+        self.input_ids.copy_(self.input_ids_h, non_blocking=True)
+        self.positions.copy_(self.positions_h, non_blocking=True)
+        self.block_tables.copy_(self.block_tables_h, non_blocking=True)
+        self.seq_lens.copy_(self.seq_lens_h, non_blocking=True)
+        self.write_block.copy_(self.write_block_h, non_blocking=True)
+        self.write_slot.copy_(self.write_slot_h, non_blocking=True)
+        self.pos_t.copy_(self.pos_t_h, non_blocking=True)
+        self.graph.replay()
+        cache.seq_len = end
+        return self.logits

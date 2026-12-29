@@ -20,8 +20,11 @@ decode 是 memory-bound：一次前向读一遍权重，读 1 个 token 与读 �
 约等于 1 次 target 前向 + γ 次 draft 前向 —— 只要接受率够高、draft 足够小，
 就能用 1 次 target 前向产出多个 token。
 
-这里 draft 每次前向也是完整模型调用（没做 CUDA Graph），所以实测加速比
-取决于「draft / target 权重比」与「接受率」两个量，bench 脚本会把它们一起报出来。
+这里有三种前向各自走 CUDA Graph（都在 γ、batch=1 的单请求前提下形状固定）：
+- draft 的逐 token 猜 / target 的纠正·奖励单 token 前向 → `CudaGraphRunner`（batch=1）；
+- target 的「一次验证 γ 个候选」→ `VerifyGraphRunner`（1 条 seq、q_len=γ，
+  走 `paged_varlen_attn` 的静态路径）。验证步是 q_len=γ 的 28 层 eager launch，
+  不图化的话它会把投机收益全吃掉（实测加速比 vs 开图基线只有 0.37）。
 """
 
 from __future__ import annotations
@@ -95,11 +98,14 @@ class SpeculativeDecoder:
         # batch size 建 1..N 各一张，这里 N=1）。
         self.draft_runner = None
         self.target_runner = None
+        # 验证步（target 一次算 γ 个候选）的图：q_len 在捕获时必须固定，
+        # 所以按长度各捕一张（1..γ；tail 的 min(γ, remaining) 都落在表里）。
+        self.verify_runners = {}
         if use_cuda_graph and torch.cuda.is_available() and self.device.type == "cuda":
             from ..model import ops
 
             if ops.triton_enabled():
-                from .cuda_graph import CudaGraphRunner
+                from .cuda_graph import CudaGraphRunner, VerifyGraphRunner
 
                 for attr, model, pool in (("draft_runner", draft_model, draft_pool),
                                           ("target_runner", target_model, target_pool)):
@@ -110,6 +116,15 @@ class SpeculativeDecoder:
                         ))
                     except Exception as exc:  # noqa: BLE001
                         print(f"[speculative] {attr} 初始化失败，退回 eager: {exc!r}")
+
+                max_blocks = min(getattr(target_pool, "num_blocks", 256), 256)
+                for q_len in range(1, self.gamma + 1):
+                    try:
+                        self.verify_runners[q_len] = VerifyGraphRunner(
+                            target_model, target_pool, q_len=q_len, max_blocks=max_blocks
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[speculative] verify 图 q_len={q_len} 初始化失败，退回 eager: {exc!r}")
 
     def _tok(self, ids: List[int]) -> torch.Tensor:
         return torch.tensor([ids], dtype=torch.long, device=self.device)
@@ -169,10 +184,16 @@ class SpeculativeDecoder:
                         stats.num_draft_forwards += 1
 
                 # ---- 2) target 一次前向验证 γ 个候选 ----
-                # is_prefill=True：需要 causal 掩码（q_len > 1 且带 cache）
-                t_all = self.target.forward(
-                    self._tok(proposals), cache=t_cache, is_prefill=True, past_len=cached
-                )[0]
+                verify_runner = self.verify_runners.get(gamma)
+                if verify_runner is not None:
+                    # replay 返回静态输出 buffer 视图：clone 一份（[γ, vocab] 很小），
+                    # 免得被下一次 replay 覆写
+                    t_all = verify_runner.replay(proposals, cached, t_cache).clone()
+                else:
+                    # is_prefill=True：需要 causal 掩码（q_len > 1 且带 cache）
+                    t_all = self.target.forward(
+                        self._tok(proposals), cache=t_cache, is_prefill=True, past_len=cached
+                    )[0]
                 stats.num_target_forwards += 1
                 stats.num_iterations += 1
                 stats.num_draft_tokens += gamma
