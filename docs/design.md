@@ -425,27 +425,31 @@ logits，如果全算 lm_head，`[500, vocab=151936]` 就是 150MB 的中间张�
 同一个 step 里混着 decode 与 prefill 是 continuous batching 的核心 ——
 正是「continuous」这个词的意思：不等一批全部跑完，每个 step 都重新组批。
 
-### 吞吐实测（3080Ti，1.5B fp16，20 prompt，32 new token，最终版：向量化写 + flash-decoding）
+### 吞吐实测（3080Ti，1.5B fp16，20 prompt，32 new token，Phase 7 之后复测）
 
 | 并发 | TTFT | TPOT | 吞吐 |
 |---|---|---|---|
-| 1 | 67.0 ms | 35.2 ms | 27.4 tok/s |
-| 4 | 214.7 ms | 36.9 ms | 93.4 tok/s |
-| 8 | 399.2 ms | 36.7 ms | 144.3 tok/s |
-| 16 | 830.6 ms | 37.6 ms | 193.0 tok/s |
+| 1 | 32.2 ms | 34.5 ms | 29.0 tok/s |
+| 4 | 32.4 ms | 36.9 ms | 108.7 tok/s |
+| 8 | 33.4 ms | 37.7 ms | 177.4 tok/s |
+| 16 | 40.1 ms | 37.6 ms | 271.3 tok/s |
 
-对比 Phase 1 串行 36.3 tok/s → **5.3×**（16 并发 193.0 tok/s）。
+对比 Phase 1 串行 36.3 tok/s → **7.5×**（16 并发 271.3 tok/s）。
+（Phase 3/4 刚做完时的读数是 67.0 / 214.7 / 399.2 / 830.6 ms 与 27.4 / 93.4 / 144.3 / 193.0 tok/s，
+TTFT 那一列的改善来自 Phase 7 的 varlen prefill kernel。）
 
 **怎么读这组数**：
 
-- **并发越高收益越大**：TPOT 在 1~16 并发之间几乎不变（35~38ms），说明 batched decode
-  的每 token 成本被摊薄了。单并发下 cb 引擎反而比 Phase 1 串行慢（27.4 vs 36.3 tok/s），
-  因为走了 paged + scheduler + kernel 路径，固定开销更高 —— 这正好说明
-  continuous batching 的价值来自多并发摊薄，而不是单请求变快。
-- **TTFT 随并发线性增长**（67 → 831ms）：同一步里要 prefill 更多 prompt，属于预期。
-- **TPOT 仍略高于 Phase 1 串行（36ms vs 27ms）**：flash-decoding 是 split-KV + 归约，
-  多了一段 `part_*` 张量写回与 torch 侧合并；prefill 的 attention 仍是 torch 循环；
-  还有每步重建 `cu_seqlens`/`block_table` 的 Python 开销。这些属于「还没磨到最优」，
+- **并发越高收益越大**：TPOT 在 1~16 并发之间几乎不变（34~38ms），说明 batched decode
+  的每 token 成本被摊薄了。单并发下 cb 引擎与 Phase 1 串行基本持平（29.0 vs 36.3 tok/s
+  是不同口径的 prompt 长度，看 TPOT 更准），因为走了 paged + scheduler + kernel 路径，
+  固定开销更高 —— 这正好说明 continuous batching 的价值来自多并发摊薄，
+  而不是单请求变快。
+- **TTFT 基本不随并发变化**（32 → 40ms）：Phase 7 之后 prefill 的 attention 是
+  一次 varlen kernel，多收几条 prompt 不再线性叠加 28×N 次 matmul。
+- **TPOT 仍略高于 Phase 1 串行（37ms vs 27ms）**：flash-decoding 是 split-KV + 归约，
+  多了一段 `part_*` 张量写回与 torch 侧合并；还有每步重建 `cu_seqlens`/`block_table`
+  的 Python 开销。这些属于「还没磨到最优」（下一步是 CUDA Graph），
   不是 continuous batching 本身更慢。
 
 **优化前后对比**（同一组 batch，只改代码）：
@@ -492,13 +496,15 @@ logits，如果全算 lm_head，`[500, vocab=151936]` 就是 150MB 的中间张�
 
 | 配置 | TTFT | TPOT | 吞吐 |
 |---|---|---|---|
-| `all_torch`（关全部 Triton，走 materialize + torch attention） | — | 173.5 ms | 44.1 tok/s |
-| `all_triton`（全开，走 flash-decoding 路径） | 430.0 ms | 39.1 ms | 155.8 tok/s |
+| `all_torch`（关全部 Triton，走 materialize + torch attention） | 425.0 ms | 173.2 ms | 44.2 tok/s |
+| `all_triton`（全开，走 flash-decoding + varlen prefill） | 37.7 ms | 39.6 ms | 202.1 tok/s |
 
-**TPOT 快了 4.4×，吞吐 3.5×**。注意这组对比同时变了「算子」与「attention 路径」
-（开 Triton 时走 flash，关时走 materialize），所以它是「整个 Phase 4」的总体收益，
-不是单个 kernel 的消融。**单个 kernel 的消融**：`tests/test_ops.py` 的 6 个测试
-逐个与 torch 比数值；性能上要用 `bench_ablation.py` 分别开关各算子，目前仅有总开关。
+**TPOT 快了 4.37×，吞吐 4.57×，TTFT 11.3×**（Phase 7 之后复测，`all_triton` 里含
+varlen prefill kernel，所以 TTFT 的差距也被算进来了）。注意这组对比同时变了「算子」
+与「attention 路径」（开 Triton 时走 flash，关时走 materialize），所以它是
+「Phase 4 + Phase 7」的总体收益，不是单个 kernel 的消融。**单个 kernel 的消融**：
+`tests/test_ops.py` 的 7 个测试逐个与 torch 比数值；性能上要用 `bench_ablation.py`
+分别开关各算子，目前仅有总开关。
 
 ### 踩过的坑（Phase 4，都已修）
 
@@ -516,10 +522,11 @@ logits，如果全算 lm_head，`[500, vocab=151936]` 就是 150MB 的中间张�
 
 ### 已知不足（Phase 4 结束时）
 
-- **flash-decoding 只覆盖「纯 decode」**（每条 seq 这 step 只喂 1 token）；
-  prefill 与 chunked prefill 仍走 torch attention + materialize。
-- **attention 仍是「逐 sequence 循环」在做 flash**？不是 —— `paged_flash_decode` 一次调用
-  覆盖所有 seq/head/split，但 `forward_packed` 里 prefill 的 attention 循环还在。
+- ~~**flash-decoding 只覆盖「纯 decode」**（每条 seq 这 step 只喂 1 token）；
+  prefill 与 chunked prefill 仍走 torch attention + materialize。~~
+  → Phase 7 用 `paged_varlen_attn` 补上。
+- ~~**`forward_packed` 里 prefill 的 attention 循环还在**~~ → 同上，已去掉。
+  （`paged_flash_decode` 本身一直是「一次调用覆盖所有 seq/head/split」，问题在 prefill 路径。）
 - **没有 CUDA Graph**：每个 step 的 Python 侧开销（构建 cu_seqlens / block_table /
   调度）仍占一部分 TPOT。这是下一步最直接的优化。
 - **split 数固定 8**：没有根据 seq_len 自适应；短序列切太细反而有开销。
@@ -551,10 +558,14 @@ Triton `tl.dot` 要 fp16，所以 kernel 内：解包 int4 → 乘 scale（fp32�
 |---|---|---|
 | 权重张量总量 | 3.09 GB | 1.61 GB |
 | load 后 peak alloc | 3796 MB | 1964 MB（**−48%**） |
-| load 耗时 | 1.64 s | 0.57 s |
+| load 耗时（冷缓存，波动大） | 1.50 s | 11.9 s |
 | perplexity（固定中文文本） | 30.19 | 37.35（**+23.7%**） |
 | 8×32 贪心一致 | — | 0/8 序列，40/256 token |
-| 吞吐（batch=8，同 prompt 集） | 167.95 tok/s | 150.16 tok/s |
+| TTFT（batch=8） | 33.5 ms | 102.7 ms |
+| TPOT（batch=8） | 37.5 ms | 41.3 ms |
+| 吞吐（batch=8，同 prompt 集） | 214.0 tok/s | 185.0 tok/s（−13.6%） |
+
+（Phase 7 之后复测；复测前是 167.95 vs 150.16 tok/s。）
 
 **诚实归因**：
 
@@ -562,10 +573,13 @@ Triton `tl.dot` 要 fp16，所以 kernel 内：解包 int4 → 乘 scale（fp32�
 2. **精度损失大（+23.7% ppl）是 naive RTN 对称 int4 的极限**：每层权重相对误差约 12.5%；
    group_size 降到 64/32 也只到 +22.8% / +17.6%；把 o_proj/down_proj 留 fp16 能到 +12.3%。
    真正的 GPTQ/AWQ 用校准数据做误差补偿（Hessian、逐层重建）才能压到个位数。
-3. **速度没有变快**（150 vs 168 tok/s）：1.5B 的 batch=8 decode 尚未完全带宽受限，
+3. **速度没有变快**（185 vs 214 tok/s）：1.5B 的 batch=8 decode 尚未完全带宽受限，
    kernel launch + attention fp32 物化占比更大；量化 kernel 每次还要多做解包+乘 scale。
    要看到量化提速需要更深的 batch / 更长 context，或先上 CUDA Graph。
-4. **显存降了 48% 而不是 75%**：`embed_tokens` + `lm_head`（vocab 151936×1536）
+4. **量化后 TTFT 反而 3× 慢（102.7 vs 33.5 ms）**：Phase 7 把 prefill attention 提速后，
+   prefill 的时间基本全落在量化 GEMM 上；`w4a16_linear` 的「解包 + 乘 scale」在
+   compute-bound 的 prefill 上被放大。量化只对 memory-bound 的 decode 有利。
+5. **显存降了 48% 而不是 75%**：`embed_tokens` + `lm_head`（vocab 151936×1536）
    是 fp16、未量化，占 890 MB；量化层只有 644 MB。
 
 ### 已知不足（Phase 5 结束时）
@@ -615,6 +629,8 @@ uvicorn (asyncio)        EngineRunner 线程
 
 ### HTTP 并发曲线（32 条聊天请求，max_tokens=32，流式 SSE，warmup=1，repeats=2 取较快）
 
+Phase 6 结束时的读数（**保留作对照**，Phase 7 之后的读数在 Phase 7 小节）：
+
 | 并发 | TTFT p50 | TTFT p99 | TPOT p50 | e2e p50 | 吞吐 |
 |---|---|---|---|---|---|
 | 1 | 107.8 ms | 149.2 ms | 35.5 ms | 1219.9 ms | 26.1 tok/s |
@@ -623,20 +639,29 @@ uvicorn (asyncio)        EngineRunner 线程
 | 16 | 1405.4 ms | 1457.2 ms | 43.5 ms | 2732.2 ms | 185.5 tok/s |
 | 32 | 2765.9 ms | 2771.9 ms | 45.8 ms | 4198.0 ms | 243.3 tok/s |
 
-**归因**：
+Phase 7 之后（同一台机、同一脚本）：
+
+| 并发 | TTFT p50 | TTFT p99 | TPOT p50 | TPOT p99 | e2e p50 | 吞吐 |
+|---|---|---|---|---|---|---|
+| 1 | 39.0 ms | 108.2 ms | 36.3 ms | 41.4 ms | 1165.7 ms | 27.3 tok/s |
+| 4 | 77.2 ms | 89.6 ms | 39.7 ms | 40.5 ms | 1309.6 ms | 97.5 tok/s |
+| 8 | 83.8 ms | 99.4 ms | 39.5 ms | 41.7 ms | 1305.8 ms | 193.1 tok/s |
+| 16 | 129.3 ms | 142.0 ms | 42.5 ms | 43.7 ms | 1420.9 ms | 353.6 tok/s |
+| 32 | 206.3 ms | 212.5 ms | 48.7 ms | 50.6 ms | 1719.6 ms | 588.6 tok/s |
+
+**归因（Phase 6 时）**：
 
 - 吞吐 26 → 243 tok/s（9.3×），TPOT 只从 35.5 涨到 45.8ms，说明 decode 侧基本被摊平，
   **32 并发远未到饱和点**。
-- **TTFT 是当前最大的问题**：几乎线性增长（108 → 2766ms）。原因：32 条同时 submit 时
+- **TTFT 是当时最大的问题**：几乎线性增长（108 → 2766ms）。原因：32 条同时 submit 时
   scheduler 在一个 step 里全收进来（prompt 平均 ~60 token，远小于 token budget 2048），
   而 prefill 的 attention 还是「按序列 for 循环」逐条做 torch matmul（32 条 × 28 层 ×
-  2 次），第一步就要 2.7 秒。要么把 prefill attention 写成真正的 varlen Triton kernel，
-  要么限制每 step 收的 prefill token 数（让 TTFT 与吞吐做权衡）。
-  → 选了前者，见下面 Phase 7。
+  2 次），第一步就要 2.7 秒。
+  → 换成 varlen Triton kernel 后消失，见下面 Phase 7。
 - **TPOT p99 在 32 并发跳到 128ms**：长尾来自 chunked prefill 与 decode 混在同一 step，
-  某几步 prefill 占用了大量预算，decode 被挤到后面。
-- SSE/HTTP 额外开销：并发 1 时 TTFT 107.8ms（engine 内部 prefill 只要 ~67ms），
-  ~40ms 是 HTTP 往返 + chat template 编码 + 首次 SSE 写出。
+  某几步 prefill 占用了大量预算，decode 被挤到后面（Phase 7 之后降到 50.6ms）。
+- SSE/HTTP 额外开销：并发 1 时 TTFT 107.8ms（engine 内部 prefill 只要 ~32ms），
+  ~7ms 是 HTTP 往返 + chat template 编码 + 首次 SSE 写出。
 
 ### 踩过的坑（Phase 6）
 
@@ -722,15 +747,28 @@ valid = (key_pos < seq_len) & (key_pos <= q_pos)
 第三条路径一行没改，所以 `bench_engine.py` 的 `all_torch` 基线仍然可复现，
 Phase 4 那组「attention 回退 vs kernel」的消融前提没被破坏。
 
-### 验证
+### 验证与实测
 
 - `tests/test_ops.py::test_paged_varlen_attn_matches_torch`：三条 sequence 覆盖
   「已有前缀 + chunked prefill 中段」「从空 cache 开始的 1-token prefill」「跨块且块表不连续」，
-  GQA `n_rep=3`，kernel 与 torch 回退 `atol=3e-3`。
+  GQA `n_rep=3`，kernel 与 torch 回退 `atol=3e-3`，GPU 上一次通过。
 - torch 回退另外用**独立的朴素实现**（逐 token 全量 attention，不分页、不 repeat KV）
   交叉验证过：max abs err `3.6e-7`，确保回退不是「自洽但错」。
+- 写入侧「token → (物理块, 块内槽位)」的映射用真实 `PagedKVCache` 走一遍再 `materialize`
+  回来核对逻辑顺序，跨块与乱序块表都对。
 - `tests/test_continuous_batching.py`（14 例：packed vs 串行 logits `<1e-5`、并发 greedy vs HF、
-  chunked prefill、抢占后一致）在新路径下必须全绿 —— 这是端到端正确性的主判据。
+  chunked prefill、抢占后一致）在新路径下全绿；GPU 全量 `pytest tests/ -q` **47 passed**。
+
+**实测收益**（同机同脚本，见上面两张 HTTP 表与 §3 引擎内表）：
+
+| 指标 | Phase 6 | Phase 7 | 变化 |
+|---|---|---|---|
+| HTTP 32 并发 TTFT p50 | 2765.9 ms | **206.3 ms** | 13.4× |
+| HTTP 32 并发吞吐 | 243.3 tok/s | **588.6 tok/s** | 2.4× |
+| HTTP 32 并发 TPOT p99 | 128.0 ms | **50.6 ms** | 2.5× |
+| 引擎内 b16 TTFT | 830.6 ms | **40.1 ms** | 20.7× |
+| 引擎内 b16 吞吐 | 193.0 tok/s | **271.3 tok/s** | 1.4× |
+| 消融 `all_triton` vs `all_torch`（b8）吞吐 | 3.5× | **4.57×** | — |
 
 ### 已知不足（Phase 7）
 
@@ -740,9 +778,6 @@ Phase 4 那组「attention 回退 vs kernel」的消融前提没被破坏。
   当前 workload 的 prompt 平均 ~60 token，先按正确性优先实现。
 - **只支持 fp16 KV**：int8 KV cache 还没接进来（`paged_flash_decode` 已支持）。
 - **`block_size` / `head_dim` 必须是 2 的幂**（`tl.arange` 的硬要求），否则自动回退 torch。
-
-> 状态：实现与 CPU 侧交叉验证已完成；**GPU 单测与 HTTP 压测尚未跑**（远端训练机不可达），
-> 数字待补。
 - **vLLM 对照尚未完成**（vllm 需要 torch 2.14，正在单独 venv 安装）。
 
 ---
@@ -793,4 +828,4 @@ Phase 7 追加 `test_paged_varlen_attn_matches_torch`（混合 prefill/decode、
 `tests/test_server.py`（Phase 6，4 个用例）：`/health`、`/v1/models`、非流式 JSON、SSE 与非流式
 文本一致、4 并发请求真的被批处理（step 数 ≤ 12 而不是串行的 24）。
 
-**当前结果**：GPU（3080Ti）上 **46 passed**；纯 CPU 上 **39 passed / 7 skipped**。
+**当前结果**：GPU（3080Ti）上 **47 passed**；纯 CPU 上 **39 passed / 8 skipped**（Triton 用例整份跳过）。

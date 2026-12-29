@@ -4,21 +4,21 @@
   "token_match": "40/256",
   "fp16": {
     "tag": "fp16",
-    "load_s": 1.64,
+    "load_s": 1.5,
     "ppl": 30.1934,
-    "ttft_ms": 394.46,
-    "tpot_ms": 36.42,
-    "throughput_tok_s": 167.95,
+    "ttft_ms": 33.45,
+    "tpot_ms": 37.48,
+    "throughput_tok_s": 214.04,
     "peak_mb": 3796.1,
     "kv_pool_mb": 224.0
   },
   "w4a16": {
     "tag": "w4a16",
-    "load_s": 0.57,
+    "load_s": 11.87,
     "ppl": 37.3512,
-    "ttft_ms": 450.51,
-    "tpot_ms": 40.44,
-    "throughput_tok_s": 150.16,
+    "ttft_ms": 102.69,
+    "tpot_ms": 41.29,
+    "throughput_tok_s": 185.01,
     "peak_mb": 1963.6,
     "kv_pool_mb": 224.0
   }

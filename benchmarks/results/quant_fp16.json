@@ -1,10 +1,10 @@
 {
   "tag": "fp16",
-  "load_s": 1.64,
+  "load_s": 1.5,
   "ppl": 30.1934,
-  "ttft_ms": 394.46,
-  "tpot_ms": 36.42,
-  "throughput_tok_s": 167.95,
+  "ttft_ms": 33.45,
+  "tpot_ms": 37.48,
+  "throughput_tok_s": 214.04,
   "peak_mb": 3796.1,
   "kv_pool_mb": 224.0,
   "outputs": [
