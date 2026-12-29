@@ -89,7 +89,7 @@ def collect_hessians(
     通过临时包装 `_linear` 捕获目标层的输入（模型不是 nn.Module，无法用
     forward hook；包装是最小侵入的做法，结束后原样还原）。
     """
-    targets = set(QUANT_SUFFIXES)
+    targets = tuple(QUANT_SUFFIXES)   # endswith 需要 tuple，不能是 set
     hessians: dict[str, torch.Tensor] = {}
     counts: dict[str, int] = {}
 
