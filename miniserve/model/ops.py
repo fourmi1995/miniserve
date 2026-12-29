@@ -51,6 +51,11 @@ def _use(flag: Optional[bool]) -> bool:
     return triton_enabled() if flag is None else (flag and TRITON_AVAILABLE)
 
 
+def _is_pow2(n: int) -> bool:
+    """`tl.arange` 要求长度是 2 的幂；不满足时调用方走 torch 回退。"""
+    return n > 0 and (n & (n - 1)) == 0
+
+
 # ===========================================================================
 # RMSNorm（含残差融合）
 # ===========================================================================
@@ -569,13 +574,12 @@ def paged_varlen_attn(
 
     cu = cu_seqlens.to(torch.int64)
     n_seq = cu.shape[0] - 1
-    q_lens = cu[1:] - cu[:-1]
-    # 每个 token 属于第几条 sequence（全向量化，避免 T 次 Python 循环）
-    seq_indices = torch.repeat_interleave(
-        torch.arange(n_seq, device=q.device), q_lens
-    )
 
-    if q.is_cuda and _use(use_triton):
+    if q.is_cuda and _use(use_triton) and _is_pow2(block_size) and _is_pow2(head_dim):
+        # 每个 token 属于第几条 sequence（全向量化，避免 T 次 Python 循环）
+        seq_indices = torch.repeat_interleave(
+            torch.arange(n_seq, device=q.device), cu[1:] - cu[:-1]
+        )
         bt = block_tables.to(torch.int32).contiguous()
         sl = seq_lens.to(torch.int32).contiguous()
         pos = positions.to(torch.int32).contiguous()
