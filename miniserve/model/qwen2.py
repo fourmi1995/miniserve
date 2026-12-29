@@ -325,12 +325,13 @@ class Qwen2ForCausalLM:
         """一次前向处理同一 step 里的多条 sequence（变长）。返回 [N, vocab] 的 logits。
 
         实现方式：**packed**。所有 token 拼成一个 1D 序列 `[T]`，线性层 / RMSNorm / RoPE
-        一次算完（这才是 batching 的收益所在）；attention 因为每条 sequence 的 KV 长度
-        不同，按 sequence 循环单独算（各自用块表 gather 自己的 KV）。
-
-        和逐条串行相比省掉的是：N 次 GEMM → 1 次 GEMM（T 个 token 拼一起），
-        kernel launch 次数也按 N 倍减少。attention 的循环留给 Phase 4 的
-        flash-decoding kernel 去消掉。
+        一次算完（这才是 batching 的收益所在）；attention 按「本 step 每条 seq 喂几个
+        token」分三条路：
+          1. 全 decode（每条 1 token）+ paged + Triton → `paged_flash_decode`（split-KV）
+          2. 含 prefill（有 seq 多于 1 token）+ paged + Triton → `paged_varlen_attn`
+             （整个 packed batch 一次 kernel，不 materialize KV）
+          3. 其余（CPU / 关掉 Triton / 非分页 cache）→ 逐 seq `update + attention`，
+             作为可复现的消融基线（`all_torch`）
         """
         cfg = self.config
         w = self.weights
@@ -347,46 +348,66 @@ class Qwen2ForCausalLM:
         hd = cfg.head_dim
         n_rep = cfg.num_key_value_groups
 
-        # 是否走「纯 decode + paged KV + Triton」的 flash-decoding 路径：
-        # 每条 sequence 这一 step 只喂 1 个 token，且 cache 是分页的。
+        # 两条 Triton 快路径，按「本 step 每条 seq 喂几个 token」分工：
+        #   use_flash  —— 每条 seq 恰好 1 个 token（decode）：split-KV flash-decoding
+        #   use_varlen —— 至少一条 seq 有多个 token（prefill / chunked prefill）：
+        #                 varlen 分页 attention，一次算完整个 packed batch
         all_decode_1tok = all(cu_seqlens[i + 1] - cu_seqlens[i] == 1 for i in range(n_seq))
         paged_caches = [c for c in caches if hasattr(c, "block_table")]
-        use_flash = (
-            all_decode_1tok
-            and len(paged_caches) == len(caches)
+        fast_path_ok = (
+            len(paged_caches) == len(caches)
             and ops.triton_enabled()
             and hidden.is_cuda
         )
-        # flash 路径需要「写入后的 seq_len」= 写入前 seq_len + 1（seq_len 只在最后一层推进）
-        pre_lens = [c.seq_len for c in caches] if use_flash else None
-        if use_flash:
+        use_flash = fast_path_ok and all_decode_1tok
+        use_varlen = fast_path_ok and not all_decode_1tok
+
+        # 两条路径都需要「本 step 写入后的 seq_len」（seq_len 只在最后一层推进）
+        pre_lens = [c.seq_len for c in caches]
+        q_lens = [cu_seqlens[i + 1] - cu_seqlens[i] for i in range(n_seq)]
+        seq_ends = [pre_lens[i] + q_lens[i] for i in range(n_seq)]
+
+        if use_flash or use_varlen:
             # 循环外一次性把块申请好、把块表/长度搬上 GPU —— 否则 28 层每层都要
             # torch.tensor(list) 触发 host->device 同步，把 kernel 收益全吃掉。
             pool = caches[0].pool
             block_size = pool.block_size
-            for c in caches:
-                need = (c.seq_len + 1 + block_size - 1) // block_size
+            for i, c in enumerate(caches):
+                need = (seq_ends[i] + block_size - 1) // block_size
                 while len(c.block_table) < need:
                     c.block_table.append(pool.allocator.allocate())
-            lens_list = [l + 1 for l in pre_lens]
-            lens = torch.tensor(lens_list, dtype=torch.int32, device=hidden.device)
-            max_blocks = max(1, max((l + block_size - 1) // block_size for l in lens_list))
+            lens = torch.tensor(seq_ends, dtype=torch.int32, device=hidden.device)
+            max_blocks = max(1, max((l + block_size - 1) // block_size for l in seq_ends))
             bt = torch.zeros((n_seq, max_blocks), dtype=torch.int32, device=hidden.device)
             for i, c in enumerate(caches):
                 blocks = c.block_table.as_list()
                 bt[i, :len(blocks)] = torch.tensor(blocks, dtype=torch.int32, device=hidden.device)
 
-            # ---- 预先算好「本 step 每条 seq 要写哪个 (block, slot)」----
-            # decode 时每条 seq 正好写 1 个 token，所以每层只需一次向量化索引，
-            # 而不是 N 次 Python 循环 + 2N 次 copy_（那是 28 层 × 16 并发 = 896 次 launch）。
-            write_block = torch.tensor(
-                [caches[i].block_table[pre_lens[i] // block_size] for i in range(n_seq)],
-                dtype=torch.long, device=hidden.device,
-            )
-            write_slot = torch.tensor(
-                [pre_lens[i] % block_size for i in range(n_seq)],
-                dtype=torch.long, device=hidden.device,
-            )
+            if use_flash:
+                # ---- 预先算好「本 step 每条 seq 要写哪个 (block, slot)」----
+                # decode 时每条 seq 正好写 1 个 token，所以每层只需一次向量化索引，
+                # 而不是 N 次 Python 循环 + 2N 次 copy_（那是 28 层 × 16 并发 = 896 次 launch）。
+                write_block = torch.tensor(
+                    [caches[i].block_table[pre_lens[i] // block_size] for i in range(n_seq)],
+                    dtype=torch.long, device=hidden.device,
+                )
+                write_slot = torch.tensor(
+                    [pre_lens[i] % block_size for i in range(n_seq)],
+                    dtype=torch.long, device=hidden.device,
+                )
+            else:
+                # ---- varlen：一次性算好「所有 token」的 (block, slot) ----
+                # token t 属于第 seq_idx[t] 条 seq、位置 pos[t]，物理块由块表查得：
+                #   write_block[t] = bt[seq_idx[t], pos[t] // block_size]
+                # 这样层循环里只有一次向量化写入，不需要按 seq 循环。
+                seq_idx_t = torch.repeat_interleave(
+                    torch.arange(n_seq, device=hidden.device),
+                    torch.tensor(q_lens, dtype=torch.long, device=hidden.device),
+                )                                             # [T]
+                pos_t = positions.to(torch.int32)              # [T]
+                write_block_t = bt[seq_idx_t, (pos_t // block_size).to(torch.long)].to(torch.long)
+                write_slot_t = (pos_t % block_size).to(torch.long)
+                cu_t = torch.tensor(cu_seqlens, dtype=torch.int32, device=hidden.device)
 
         for layer_idx in range(cfg.num_hidden_layers):
             layer = f"layers.{layer_idx}."
@@ -413,6 +434,19 @@ class Qwen2ForCausalLM:
                     n_rep=n_rep, block_size=block_size,
                     sm_scale=1.0 / math.sqrt(hd),
                 )                                             # [N, n_head, hd]
+                attn_out = out.reshape(T, n_head * hd)
+            elif use_varlen:
+                # 1) 一次向量化写入：T 个 token 的 (block, slot) 一起写
+                #    k: [T, n_kv, hd] -> pool.keys[layer, block, slot, n_kv, hd]
+                pool.keys[layer_idx, write_block_t, write_slot_t] = k
+                pool.values[layer_idx, write_block_t, write_slot_t] = v
+                # 2) 一次调用：整个 packed batch（含混合 prefill/decode）的 causal attention
+                out = ops.paged_varlen_attn(
+                    q.contiguous(), pool.keys[layer_idx], pool.values[layer_idx],
+                    bt, lens, cu_t, pos_t,
+                    n_rep=n_rep, block_size=block_size,
+                    sm_scale=1.0 / math.sqrt(hd),
+                )                                             # [T, n_head, hd]
                 attn_out = out.reshape(T, n_head * hd)
             else:
                 attn_out = torch.empty_like(q).view(T, n_head * hd)
@@ -442,10 +476,10 @@ class Qwen2ForCausalLM:
             mlp_out = self._linear(ops.silu_mul(gate, up), name=layer + "mlp.down_proj")
             hidden = residual + mlp_out
 
-        if use_flash:
-            # flash 路径没有走 c.write()，这里补上 seq_len 推进（每层用的都是 pre_lens + 1）
+        if use_flash or use_varlen:
+            # 快路径没有走 c.update()，这里补上 seq_len 推进
             for i, c in enumerate(caches):
-                c.seq_len = pre_lens[i] + 1
+                c.seq_len = seq_ends[i]
 
         # 只对每条 sequence 的最后一个位置算 lm_head（省掉 prefill 中间位置的巨型 logits）
         last_hidden = hidden[torch.tensor(last_indices, device=hidden.device)]

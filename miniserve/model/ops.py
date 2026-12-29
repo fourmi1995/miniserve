@@ -457,3 +457,171 @@ def paged_flash_decode(
         probs = torch.softmax(scores, dim=-1)
         outs.append(torch.matmul(probs, v_i.float()).squeeze(1).to(q.dtype))  # [n_head, hd]
     return torch.stack(outs, dim=0)
+
+
+# ===========================================================================
+# 变长（varlen）分页 attention：prefill / chunked-prefill 用
+# ===========================================================================
+# 与 paged_flash_decode 的分工：
+#   - decode（每条 seq 本 step 只有 1 个 token）→ paged_flash_decode，
+#     它的并行维度是 KV block（split-KV），因为只有 1 个 query，算力必须靠切 KV 才能用满。
+#   - prefill（每条 seq 本 step 有多个 token）→ 本 kernel，
+#     并行维度是 query token（天然足够多），每个 program 负责 (1 个 token, 1 个 head)，
+#     沿 causal 范围内自己的 KV block 走 online softmax。
+#
+# 为什么需要它：原来的 prefill attention 是「按 sequence 的 Python 循环」——
+#   N 条 seq × 28 层 → N*28 次 materialize(gather 拷贝) + N*28 次 torch matmul，
+#   launch 次数与显存往返都随并发线性涨，这是 HTTP 32 并发 TTFT 2766ms 的主因。
+#   本 kernel 把整个 packed batch 的 attention 压成 28 次 launch，且不再 materialize。
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _varlen_attn_kernel(
+        Q, K, V, BT, SL, POS, SIDX, OUT,
+        stride_qt, stride_qh,
+        stride_kb, stride_ks, stride_kh,
+        stride_vb, stride_vs, stride_vh,
+        stride_btn, stride_btb,
+        stride_on, stride_oh,
+        n_rep,
+        sm_scale,
+        BLOCK_SIZE: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        t = tl.program_id(0)          # packed 里的第 t 个 query token
+        head = tl.program_id(1)
+
+        seq = tl.load(SIDX + t)       # 该 token 属于第几条 sequence
+        seq_len = tl.load(SL + seq)   # 该 sequence 本 step 写入后的总长（= seq_end）
+        q_pos = tl.load(POS + t)      # 该 token 在 sequence 内的绝对位置
+        kv_head = head // n_rep       # GQA：多个 q head 共享一个 kv head
+
+        offs_d = tl.arange(0, BLOCK_D)
+        offs_t = tl.arange(0, BLOCK_SIZE)
+
+        q = tl.load(Q + t * stride_qt + head * stride_qh + offs_d).to(tl.float32)
+
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+        # 因果：block 索引 > q_pos // BLOCK_SIZE 的块整块都被屏蔽，不用读
+        n_blocks = (q_pos + BLOCK_SIZE) // BLOCK_SIZE
+
+        for bi in range(0, n_blocks):
+            blk = tl.load(BT + seq * stride_btn + bi * stride_btb)
+            k_base = blk.to(tl.int64) * stride_kb + kv_head * stride_kh
+            k = tl.load(
+                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :]
+            ).to(tl.float32)
+            qk = tl.sum(q[None, :] * k, axis=1) * sm_scale
+
+            # 两个 mask 缺一不可：
+            #   key_pos < seq_len —— 本 step 之后的位置还没写进池（含 chunked prefill 的尾块）
+            #   key_pos <= q_pos —— causal
+            key_pos = bi * BLOCK_SIZE + offs_t
+            valid = (key_pos < seq_len) & (key_pos <= q_pos)
+            qk = tl.where(valid, qk, -float("inf"))
+
+            m_new = tl.maximum(m_i, tl.max(qk, axis=0))
+            p = tl.exp(qk - m_new)
+            alpha = tl.exp(m_i - m_new)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+
+            v_base = blk.to(tl.int64) * stride_vb + kv_head * stride_vh
+            v = tl.load(
+                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :]
+            ).to(tl.float32)
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            m_i = m_new
+
+        tl.store(
+            OUT + t * stride_on + head * stride_oh + offs_d,
+            (acc / l_i).to(OUT.dtype.element_ty),
+        )
+
+
+def paged_varlen_attn(
+    q: torch.Tensor,                    # [T, n_head, head_dim]（所有 sequence 的 token 拼在一起）
+    k_cache: torch.Tensor,              # [num_blocks, block_size, n_kv_head, head_dim]
+    v_cache: torch.Tensor,
+    block_tables: torch.Tensor,         # [N, max_blocks] int32
+    seq_lens: torch.Tensor,             # [N] int32，每条 sequence 写入后的总长（= seq_end）
+    cu_seqlens: torch.Tensor,           # [N+1] int32，packed 的分段边界
+    positions: torch.Tensor,            # [T] int32，每个 token 在所属 sequence 内的绝对位置
+    *,
+    n_rep: int,
+    block_size: int,
+    sm_scale: float,
+    use_triton: Optional[bool] = None,
+) -> torch.Tensor:
+    """变长批的 causal 分页 attention，返回 [T, n_head, head_dim]。
+
+    KV 已经在调用前写进分页池（`pool.keys[layer, wb, ws] = k`），这里只读不写，
+    所以不需要 materialize —— 这是相对「逐 sequence gather + matmul」的主要收益。
+
+    torch 回退路径语义与 kernel 完全一致（fp32 分数 / softmax / 累加、causal、GQA），
+    用于 CPU 单测与无 Triton 环境。
+    """
+    n_tok, n_head, head_dim = q.shape
+    if n_tok == 0:
+        return q
+
+    cu = cu_seqlens.to(torch.int64)
+    n_seq = cu.shape[0] - 1
+    q_lens = cu[1:] - cu[:-1]
+    # 每个 token 属于第几条 sequence（全向量化，避免 T 次 Python 循环）
+    seq_indices = torch.repeat_interleave(
+        torch.arange(n_seq, device=q.device), q_lens
+    )
+
+    if q.is_cuda and _use(use_triton):
+        bt = block_tables.to(torch.int32).contiguous()
+        sl = seq_lens.to(torch.int32).contiguous()
+        pos = positions.to(torch.int32).contiguous()
+        sidx = seq_indices.to(torch.int32).contiguous()
+        qc = q.contiguous()
+        out = torch.empty_like(qc)
+        _varlen_attn_kernel[(n_tok, n_head)](
+            qc, k_cache, v_cache, bt, sl, pos, sidx, out,
+            qc.stride(0), qc.stride(1),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            bt.stride(0), bt.stride(1),
+            out.stride(0), out.stride(1),
+            n_rep,
+            sm_scale,
+            BLOCK_SIZE=block_size,
+            BLOCK_D=head_dim,
+        )
+        return out
+
+    # ---- torch 回退：按 sequence 各自 gather KV，再做带 causal mask 的 attention ----
+    n_kv = k_cache.shape[2]
+    outs = []
+    for i in range(n_seq):
+        s, e = int(cu[i]), int(cu[i + 1])
+        if e <= s:
+            continue
+        seq_len = int(seq_lens[i])
+        n_blk = (seq_len + block_size - 1) // block_size
+        blocks = block_tables[i][:n_blk].tolist()
+        k_i = k_cache[blocks].reshape(-1, n_kv, head_dim)[:seq_len]     # [seq, n_kv, hd]
+        v_i = v_cache[blocks].reshape(-1, n_kv, head_dim)[:seq_len]
+        k_i = k_i.transpose(0, 1)                                       # [n_kv, seq, hd]
+        v_i = v_i.transpose(0, 1)
+        if n_rep > 1:
+            k_i = k_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, seq_len, head_dim)
+            v_i = v_i[:, None].expand(-1, n_rep, -1, -1).reshape(-1, seq_len, head_dim)
+
+        q_i = q[s:e].float().transpose(0, 1)                            # [n_head, q_len, hd]
+        scores = torch.matmul(q_i, k_i.float().transpose(1, 2)) * sm_scale
+        key_pos = torch.arange(seq_len, device=q.device)
+        q_pos = positions[s:e].to(torch.long)
+        mask = key_pos[None, :] <= q_pos[:, None]                        # [q_len, seq]
+        scores = scores.masked_fill(~mask[None, :, :], float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        outs.append(torch.matmul(probs, v_i.float()).transpose(0, 1).to(q.dtype))
+    if not outs:
+        return torch.zeros_like(q)
+    return torch.cat(outs, dim=0)
