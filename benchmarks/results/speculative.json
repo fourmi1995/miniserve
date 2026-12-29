@@ -1,0 +1,49 @@
+{
+  "target": "/root/models/Qwen2.5-1.5B-Instruct",
+  "draft": "/root/models/Qwen2.5-0.5B-Instruct",
+  "gamma": 4,
+  "num_prompts": 4,
+  "max_new_tokens": 16,
+  "device": "cuda",
+  "baseline_s_median": 0.7347,
+  "speculative_s_median": 1.3192,
+  "speedup": 0.557,
+  "acceptance_rate": 0.5974,
+  "draft_tokens": 77,
+  "accepted_tokens": 46,
+  "bonus_tokens": 7,
+  "target_forwards": 43,
+  "tokens_per_target_forward": 1.233,
+  "exact_match_vs_baseline": "4/4",
+  "mismatches": 0,
+  "gamma_sweep": [
+    {
+      "gamma": 2,
+      "acceptance_rate": 0.7091,
+      "speedup": 0.556,
+      "tokens_per_target_forward": 0.947,
+      "baseline_s_median": 0.6826,
+      "speculative_s_median": 1.2284,
+      "exact_match_vs_baseline": "4/4"
+    },
+    {
+      "gamma": 3,
+      "acceptance_rate": 0.6515,
+      "speedup": 0.56,
+      "tokens_per_target_forward": 1.104,
+      "baseline_s_median": 0.6804,
+      "speculative_s_median": 1.214,
+      "exact_match_vs_baseline": "4/4"
+    },
+    {
+      "gamma": 4,
+      "acceptance_rate": 0.5974,
+      "speedup": 0.557,
+      "tokens_per_target_forward": 1.233,
+      "baseline_s_median": 0.7347,
+      "speculative_s_median": 1.3192,
+      "exact_match_vs_baseline": "4/4"
+    }
+  ],
+  "note": "基线 = target 单请求 eager 逐 token（无 CUDA Graph）；draft 也是 eager，每次前向 ~40ms 固定开销。加速比 <1 的原因是 draft 前向次数（~19/prompt）超过省下的 target 前向（16→10.75），不是接受率不够。"
+}

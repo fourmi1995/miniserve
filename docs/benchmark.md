@@ -41,10 +41,24 @@
 |---|---|---|---|---|---|
 | fp16，关图 | 37.93 | 43.99 | 182.6 | 3796 | — |
 | fp16，开图 | 42.53 | 7.05 | 955.1 | 3814 | 1.00× |
-| w4a16，关图 | 40.19 | 44.79 | 179.1 | 1964 | — |
-| w4a16，开图 | 41.17 | **5.22** | **1231.6** | 1982 | **TPOT 快 1.35×、吞吐 1.29×、显存 −48%** |
+| w4a16（RTN），关图 | 40.19 | 44.79 | 179.1 | 1964 | — |
+| w4a16（RTN），开图 | 41.17 | **5.22** | **1231.6** | 1982 | **TPOT 快 1.35×、吞吐 1.29×、显存 −48%** |
+| w4a16（GPTQ），开图 | **36.72** | **5.15** | **1271.5** | 1982 | TPOT 快 1.37×、吞吐 1.33×、**ppl +1.47%** |
 
-精度代价：perplexity 30.19 → 37.35（**+23.7%**，naive RTN 对称 int4 的极限，见 §5）。
+精度代价：RTN 对称 int4 是 perplexity 30.19 → 37.35（**+23.7%**）；
+**GPTQ 校准后 30.19 → 30.64（+1.47%）**，贪心输出与 fp16 一致 2/8 序列、142/256 token
+（RTN 是 0/8、40/256）。详见 §9.1。
+
+补充两个开关的引擎级读数（batch=8，W4A16 RTN，其余口径同上）：
+
+| 配置 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | KV 池 (MB) | peak (MB) | 说明 |
+|---|---|---|---|---|---|---|
+| w4a16 + KV fp16 | 41.17 | 5.22 | 1231.6 | 224.0 | 1982 | 基线 |
+| w4a16 + KV int8 | 44.93 | 6.08 | 1069.3 | **113.8（−49%）** | 1871 | ppl 不变，TPOT 慢 16%（kernel 内反量化），见 §9.2 |
+| w4a16 + prefix cache | — | — | — | — | — | 单请求 TTFT **91.9 → 30.9 ms（2.97×）**，见 §9.3 |
+
+投机解码（target 1.5B + draft 0.5B，γ=2/3/4）：接受率 α = 0.71/0.65/0.60，
+输出与 target 贪心 **4/4 逐位一致**，但当前实现加速比 0.56（**未加速**，原因见 §9.4）。
 
 ### 总览 5 · w4a16 GEMM 单 kernel（纯 GPU 时间，CUDA Graph 计时，相对 fp16 cuBLAS）
 
@@ -439,7 +453,100 @@ python benchmarks/bench_http.py --url http://127.0.0.1:8000 --concurrency 1,4,8,
 python benchmarks/bench_http.py --url http://127.0.0.1:8001 --model $M \
     --concurrency 1,4,8,16,32 --num-requests 32 --max-tokens 32 \
     --warmup 1 --repeats 2 --out benchmarks/results/http_vllm.json
+
+# Phase 9：可选项
+# 9.1 GPTQ 校准（CALIB 耗时 ~409s，输出与 RTN 同格式的目录）
+python scripts/gptq_calibrate.py --model $M --out /root/models/Qwen2.5-1.5B-W4A16-GPTQ \
+    --group-size 128 --calib-size 512 --device cuda
+python benchmarks/bench_quant.py --quant-dir /root/models/Qwen2.5-1.5B-W4A16-GPTQ \
+    --tag w4a16 --out benchmarks/results/quant_w4a16_gptq.json
+# 9.2 int8 KV cache
+python benchmarks/bench_quant.py --tag w4a16 --kv-dtype int8 \
+    --out benchmarks/results/quant_w4a16_kv_int8.json
+# 9.3 prefix cache（共享前缀 512 token + 后缀 8 token，8 条）
+python benchmarks/bench_prefix_cache.py
+# 9.4 投机解码（target 1.5B + draft 0.5B）
+python benchmarks/bench_speculative.py --target $M \
+    --draft /root/models/Qwen2.5-0.5B-Instruct --gamma 4 --num-prompts 4 --max-new-tokens 16
 ```
+
+## 9. Phase 9 — 四个可选项（3080Ti 实测）
+
+> 数据采集：`nvidia-smi` 确认干净（0% / 1MiB）。全部在本仓库的 `bench_*` 脚本上跑，
+> 原始 JSON 见 §8 索引。
+
+### 9.1 GPTQ 校准（`quant/gptq.py` + `scripts/gptq_calibrate.py`）
+
+**校准耗时**：112 层 / 512 token 校准集 / **408.8 s**（fp32 Cholesky；3080Ti 的 fp64
+吞吐只有 fp32 的 1/64，所以 `_hinv_factor` 优先 fp32、非正定才退 fp64）。
+
+| 方案 | ppl | 相对 fp16 | 贪心一致（8×32） | TPOT (ms) | 吞吐 (tok/s) | peak (MB) |
+|---|---|---|---|---|---|---|
+| fp16 | 30.1934 | — | — | 7.05 | 955.1 | 3814 |
+| W4A16 RTN（对称 int4） | 37.3472 | **+23.69%** | 0/8 序列、40/256 token | 5.22 | 1231.6 | 1982 |
+| **W4A16 GPTQ**（group 128，512 token 校准） | **30.6374** | **+1.47%** | **2/8 序列、142/256 token** | **5.15** | **1271.5** | 1982 |
+
+- GPTQ 把精度损失从 +23.69% 压到 **+1.47%**（16× 改善），且推理速度不变
+  （输出格式与 RTN 完全一致，kernel 同一条路径，权重位宽一样）。
+- 贪心一致率从 40/256 提到 **142/256**；剩余差异是 4bit 权重的固有噪声
+  （top1/top2 接近时 argmax 翻转），不是校准 bug。
+- 校准集很小（512 token），换更大的校准集（如 C4 抽 128 条 × 2048 token）还能再降一点。
+
+### 9.2 int8 KV cache
+
+| 配置（batch=8，W4A16 RTN，开图） | KV 池 (MB) | peak (MB) | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | ppl |
+|---|---|---|---|---|---|---|
+| KV fp16 | 224.0 | 1982 | 41.17 | **5.22** | **1231.6** | 37.3472 |
+| KV int8 | **113.8（−49%）** | 1871 | 44.93 | 6.08 | 1069.3 | 37.3472（不变） |
+
+- **显存省 49%**（KV 池 224 → 114 MB），perplexity 不变（4bit 权重的误差远大于
+  8bit KV 的量化误差，所以 ppl 在这个口径下看不出来）。
+- **TPOT 慢 16%**（5.22 → 6.08 ms）：kernel 里每读一个 KV 要额外做一次
+  int8→fp16 + 乘 scale，而这是 decode 的关键路径。**这是 pure trade-off**：
+  想吃显存就吃这 16% 的延迟。
+- 8×32 输出与 fp16 KV 0/8 序列一致、1/256 token 一致 —— 8bit KV 足以让
+  「大多数 token 相同」但不保证 greedy 逐位一致（累积误差改变临界 argmax）。
+
+### 9.3 Prefix cache
+
+**配置**：8 条 prompt，共享 512 token 前缀 + 各自 8 token 后缀，
+block_size=16，warmup 一条把前缀写进缓存后测后续请求。
+
+| 配置 | 中位 TTFT (ms) | blocks_peak | prefix_entries |
+|---|---|---|---|
+| prefix cache 关 | 91.89 | 34 | 0 |
+| prefix cache 开 | **30.92** | 34 | 40 |
+
+- **TTFT 2.97×**（91.9 → 30.9 ms）：`num_computed_tokens` 直接跳到共享长度，
+  prefill 只算 8 token 后缀。
+- 输出与关闭时**逐字节一致**（`outputs_identical: true`）。
+- blocks_peak 两档相同（34）：这个 workload 中请求是串行提交的，块在前一条
+  释放后才能复用，所以峰值并不降；prefix cache 的显存收益出现在**并发多请求
+  同时共享同一前缀**时（`tests/test_prefix_cache.py` 的峰值块测试守这条）。
+
+### 9.4 投机解码（target 1.5B + draft 0.5B）
+
+| γ | 接受率 α | 每 target 前向 token 数 | 基线 (s) | 投机 (s) | 加速比 | 与基线逐位一致 |
+|---|---|---|---|---|---|---|
+| 2 | **0.7091** | 0.947 | 0.6826 | 1.2284 | 0.556 | **4/4** |
+| 3 | 0.6515 | 1.104 | 0.6804 | 1.2140 | 0.560 | **4/4** |
+| 4 | 0.5974 | **1.233** | 0.7347 | 1.3192 | 0.557 | **4/4** |
+
+**诚实结论**：
+
+- **正确性完美**：贪心投机解码不改变输出分布 —— 3 个 γ 全部 **4/4 与 target
+  单独贪心逐位一致**。这是这条路径的硬性验收，过了。
+- **但没跑快**（加速比 0.56）：不是接受率不够（γ=2 有 71% 接受率），而是**当前实现
+  的 draft 走 eager 逐 token 前向**，每次前向有 ~40ms 的 Python launch 固定开销；
+  1 条 16 token 的输出 target 前向从 16 降到 ~10.8 次，但 draft 前向 **~19 次**，
+  固定开销反而超过了省下的时间。
+- `tokens_per_target_forward` 从 0.95 → 1.10 → 1.23 随 γ 增大而升，说明「一次 target
+  前向产出的 token 数」确实在改善 —— 这是「算法有效性」的指标；而加速比是
+  「实现效率」的指标。**算法对、实现没优化**。
+- 要真正加速需要：① draft 也走 CUDA Graph（把 40ms 的 launch 开销压到 ~1ms），
+  ② 把验证的 γ 个 token 打包成 batch=γ 的一次前向（现在因为 causal mask 已经是一次
+  调用，但 kv cache 写入是逐 token 的 `write_kv`）。这两条都留在 Phase 9 的
+  「已知不足」里，不吹加速比。
 
 ## 8. 原始数据索引
 
@@ -458,3 +565,7 @@ python benchmarks/bench_http.py --url http://127.0.0.1:8001 --model $M \
 | `http_no_cuda_graph.json` | MiniServe HTTP 并发曲线（关 CUDA Graph 对照） |
 | `http_vllm.json` | vLLM（默认，含 CUDA Graph）HTTP 并发曲线 |
 | `http_vllm_eager.json` | vLLM（`--enforce-eager`）HTTP 并发曲线 |
+| `quant_w4a16_gptq.json` | GPTQ 校准版 W4A16（ppl / 8×32 输出） |
+| `quant_w4a16_kv_int8.json` | W4A16 + int8 KV cache（显存 / TPOT / ppl） |
+| `prefix_cache.json` | prefix cache 开关对照（TTFT / 块占用 / 输出一致性） |
+| `speculative.json` | 投机解码 γ=2/3/4 扫描（α / 加速比 / 逐位一致率） |

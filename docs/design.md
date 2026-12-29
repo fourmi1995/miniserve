@@ -998,6 +998,107 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
   scale 乘在累加器侧）后 **w4a16 反超 fp16 1.35×**（5.22 vs 7.05 ms）；此前「量化只对
   memory-bound 有利但朴素 kernel 兑现不了」的判断，问题出在 kernel 只有 12 个 CTA 而非量化本身。
 - **int8 KV cache 仍未接**：`paged_flash_decode` 支持 `k_scales/v_scales`，但模型侧未启用。
+  → 已在 Phase 9 接入（见下）。
+
+---
+
+## Phase 9 · 四个可选项（GPTQ / int8 KV / prefix cache / 投机解码）
+
+> 这四个在 `docs/plan.md` 里一直是「可选」，本阶段全部落地并在 3080Ti 上实测。
+> 数据表见 `docs/benchmark.md` §9，这里只记设计与踩坑。
+
+### 9.1 GPTQ 校准（`quant/gptq.py` + `scripts/gptq_calibrate.py`）
+
+**算法**：GPTQ 论文 Algorithm 1 的逐列形式 —— 对每个量化列 j，
+`q = clamp(round(w_j / s_j), -8, 7)`，误差 `err = (w_j - q·s_j) / U[j,j]`，
+按 `w[:, j+1:] -= err · U[j, j+1:]` 补偿到所有未量化列（U 是 H⁻¹ 的 Cholesky 上三角）。
+与 RTN 的差别就在这里：RTN 每列独立舍入，GPTQ 让**当前列的舍入误差由后面的列去吸收**。
+
+**踩的坑（三个，都影响正确性或可用性）**：
+
+1. **Hessian 不能全放 GPU**：112 层 × in² × 4B，down_proj（in=8960）单层就 321 MB，
+   全放显存直接 OOM（12GB 装不下）。改成 Hessian 常驻 CPU、算 `2·xᵀx` 时临时用 GPU，
+   量化某层时再搬到设备上、用完 `del`。
+2. **逐列全量更新在 GPU 上太慢**：`w[:, j+1:] -= err · U[j, j+1:]` 做 8960 次小 kernel。
+   改成分块：块内逐列 rank-1 更新（只动块内剩余列），块尾用**一次 GEMM**
+   `w[:, b1:] -= errs @ U[b0:b1, b1:]` 补块外全部列。数学等价
+   （本地用 blocksize=16/32/128 跑同一权重，误差完全一致），但 GPU 上快两个数量级。
+3. **fp64 Cholesky 是灾难**：3080Ti 的 fp64 只有 fp32 的 1/64。`_hinv_factor` 先试
+   fp32 Cholesky，只有报非正定（病态 Hessian）才退 fp64。实测 112 层校准总耗时 409 s。
+
+**结果**：ppl 37.35（RTN，+23.7%）→ **30.64（+1.47%）**；贪心一致 40 → **142/256**。
+输出格式与 RTN 完全一样（`w4a16.safetensors` + `w4a16_meta.json`），`load_model_dir`
+不用改 —— 这就是**「量化格式与算法解耦」**带来的便利。
+
+**已知不足**：校准集只有 512 token / 12 条短文本（同一段中文模板重复）。
+换大校准集（C4 抽 128 条 × 2048）还能再降；当前数值是「算法有效性」的下界证明。
+
+### 9.2 int8 KV cache（`kv_dtype="int8"`）
+
+**存储**：`keys/values` 存 `torch.int8`，`k_scales/v_scales` 存 fp16，粒度是
+**per-(block, token_slot, head)**（一个 scale 管 128 个数，scale 开销占比 1/128）。
+量化在 `write_kv()` 里统一做（全张量操作，能被 CUDA Graph 捕获 —— 这是不能写 Python 循环的原因）。
+
+**kernel**：`paged_flash_decode` 与 `paged_varlen_attn` 都加了 `IS_INT8: tl.constexpr` 分支，
+读出来先 `to(fp16) * scale` 再进 `tl.dot`。**不能**用「读 int8 → 转 fp32 → 乘 scale」
+的 fp32 路径（那是给 torch 回退用的），否则 dot 被打到 fp32、慢 10×。
+
+**权衡（`benchmark.md` §9.2）**：KV 池 224 → 114 MB（**−49%**），但 TPOT 5.22 → 6.08 ms
+（**+16%**）—— decode 关键路径上每个 KV 元素多一次 int8→fp16 + 乘 scale。
+**这不是 bug，是 pure trade-off**：要显存就吃这 16%。ppl 完全不变（4bit 权重的误差
+远大于 8bit KV 的量化误差，在这个口径下被淹没）。
+
+### 9.3 prefix cache（`PagedKVCache.register_prefix / match_prefix`）
+
+**要解决的两个问题**：
+
+1. **token 序列不在 cache 层**：第一版在 `SequenceKVCache` 里读 `seq.token_ids`，
+   一跑就 `AttributeError` —— cache 只有块表，没有 token。改成 `register_prefix(
+   token_ids, seq)` 由 engine 显式传（engine 在每步前向之后调）。
+2. **「块回池」与「缓存失效」是两件事**：块引用归零回 free list 时**不能**删前缀条目
+   （否则缓存只对「同时活着的请求」有效，跨请求复用没了），但条目也不能一直留着
+   （否则下一轮 allocate 拿同一块写新内容，别的请求会 match 到脏块）。
+   解法是两块拼起来：**release 不动 index；`allocate()` 前由 `on_allocate` 回调删条目**。
+   命中「已回池但内容还在」的块时走 `revive()`（从 free list 摘出来、引用置 1）。
+
+**游标**：`seq.prefix_registered_blocks` 记「已登记到第几块」，保证 chunked prefill
+多步喂完一条 prompt 时每块只登记一次；`register_prefix` 用 `seq.seq_len`（已写进 KV 的
+长度）而不是 `len(token_ids)`，防止把「还没算的块」注册进去。
+
+**实测**：512 token 共享前缀 + 8 token 后缀 × 8 条，TTFT 91.9 → **30.9 ms（2.97×）**，
+输出逐字节一致。单请求串行提交时 `blocks_peak` 不变（34），显存收益只在并发共享时才出现。
+
+### 9.4 投机解码（`engine/speculative.py`）
+
+**算法**（贪心版）：draft 猜 γ 个 → target 一次前向验证（causal mask，一次算完）→
+逐位比对：argmax 相同就接受，第一个不同就用 target 的 argmax 纠正；全接受则再采 1 个
+奖励 token。两边 KV 用 `SequenceKVCache.truncate()` 回滚到「确认前缀」长度。
+
+**为什么贪心正确性有保证**：被接受的候选都等于 target 自己的 argmax，被拒的位置用
+target 的 argmax 覆盖 —— 结果与 target 单独贪心逐位一致。测试里 3 个 γ 全部 **4/4 一致**。
+
+**踩的坑**：
+
+- draft 与 target 的 KV cache 长度必须对齐：draft 在「全接受」时少算 1 个（它只猜 γ 个、
+  不验证），下一轮前要把缺的那个补算（`for pos in range(d_cache.seq_len, confirmed)`）。
+- `is_prefill=True` 的语义不只是「没有 cache」：是「q_len > 1，需要 causal mask」。
+  验证 γ 个候选时 q_len=γ 且带 cache，必须走 is_prefill=True 分支，否则 mask 用错。
+
+**诚实结论（`benchmark.md` §9.4）**：**算法对、实现没优化**。接受率 α=0.60~0.71 不低，
+`tokens_per_target_forward` 也从 0.95 升到 1.23，但加速比只有 **0.56** ——
+原因是 draft 走 eager 逐 token 前向，每次 ~40ms 固定 launch 开销，1 条 16 token 输出
+draft 要前向 ~19 次，比省下的 target 前向（16 → 10.8）还贵。
+要真加速需要 ① draft 也开 CUDA Graph、② 采样 kernel 批量化。**不吹这个数**。
+
+---
+
+## Phase 5 已知不足的后续更新（Phase 9 之后）
+
+- ~~**只有 naive RTN**~~ → GPTQ 校准已实现，ppl +23.7% → +1.47%（§9.1）。
+- ~~**没有做 int8 KV cache**~~ → 已接入，KV 池 −49%、TPOT +16%（§9.2）。
+- **`lm_head` / `embed_tokens` 未量化**（仍是真缺口）：如果连它们一起量化，权重 ~1.0 GB。
+- **perplexity 评测文本仅 169 字符**：GPTQ 的数字也是在这个短文本上算的，换长语料（wikitext）
+  数值会变，但「RTN → GPTQ 差 16 倍」的方向不会变。
 
 ---
 

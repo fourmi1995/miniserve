@@ -270,15 +270,16 @@ miniserve/
 - [x] Phase 6：SSE 服务 + 三方对照 + README/design.md/已知不足
 - [x] Phase 7（可选）：varlen prefill attention kernel（GPU 实测数据待补）
 - [x] Phase 8（可选）：decode CUDA Graph（按 batch size 1..32 各捕获一张图；TPOT 34→6ms，W4A16 路径也支持）
-- [ ] Phase 9（可选）：prefix cache / int8 KV cache / GPTQ 校准 / speculative decoding
-      —— 代码与本地测试已就绪（见下），GPU 实测数据待 3080Ti 上线后补
+- [x] Phase 9（可选）：prefix cache / int8 KV cache / GPTQ 校准 / speculative decoding
+      —— 全部落地并在 3080Ti 实测（数据见 `docs/benchmark.md` §9）
 
 ---
 
-## 9. Phase 9 — 可选项（代码已落地，GPU 数据待补）
+## 9. Phase 9 — 可选项（已实测）
 
-> 这四个可选项的代码与本地（CPU）单测已写好并入库，**等 3080Ti 上线后直接跑脚本出数据**。
-> 每个都是独立开关，默认关，不影响既有基线。
+> 四个可选项全部代码落地、GPU 实测、文档与结果 JSON 入库。每个都是独立开关，默认关。
+> **一句话结果**：GPTQ 把 ppl 从 +23.7% 压到 **+1.47%**；int8 KV 省一半 KV 显存（代价 16% 延迟）；
+> prefix cache 把共享前缀 TTFT 压到 1/3（2.97×）；投机解码**正确性 4/4 过、但当前实现没加速**。
 
 ### 9.1 Prefix cache（块共享 + 引用计数）
 
@@ -292,7 +293,9 @@ miniserve/
 - **开关**：`CacheConfig.enable_prefix_cache`（默认 False）；CLI `--prefix-cache`。
 - **本地测试**：`tests/test_prefix_cache.py` 7 用例（引用计数 / 注册命中 / 端到端输出一致 /
   峰值块占用更低 / 抢占后共享块不丢）。
-- **待补 GPU 数据**：同前缀多请求下的 TTFT 降幅与块占用比值（`bench_engine.py --prefix-cache`）。
+- **GPU 实测**（`bench_prefix_cache.py`，512 token 共享前缀 + 8 token 后缀 × 8 条）：
+  中位 TTFT 91.89 → **30.92 ms（2.97×）**，输出逐字节一致。单请求串行下 `blocks_peak`
+  不变（34），显存收益只在并发共享同一前缀时出现。
 
 ### 9.2 int8 KV cache
 
@@ -302,10 +305,12 @@ miniserve/
   `ops.paged_varlen_attn` 都加了 `IS_INT8` 分支在 kernel 内乘 scale 反量化。
 - **开关**：`CacheConfig.kv_dtype`；CLI `--kv-dtype int8`（`bench_engine.py` / `bench_quant.py`
   / `miniserve.server.api`）。
-- **本地测试**：`tests/test_ops.py::test_paged_flash_decode_int8_kv_matches_torch`（GPU 跑）；
+- **本地测试**：`tests/test_ops.py::test_paged_decode_int8_kv_matches_torch`（GPU 跑）；
   `PagedKVCache.bytes_per_block(..., kv_dtype="int8")` 与 `kv_bytes()` 已含 scale 字节。
-- **待补 GPU 数据**：fp16 / W4A16 / W4A16+KV int8 三行显存与 ppl 对照表
-  （`bench_quant.py --kv-dtype int8`）。
+- **GPU 实测**（`bench_quant.py --kv-dtype int8`，batch=8，W4A16 RTN，开图）：
+  KV 池 224.0 → **113.8 MB（−49%）**、peak 1982 → 1871 MB；TTFT 41.17 → 44.93 ms、
+  TPOT 5.22 → 6.08 ms（+16%）、吞吐 1231.6 → 1069.3 tok/s；**ppl 不变（37.3472）**。
+  结论：显存换 16% 延迟，纯 trade-off。
 
 ### 9.3 GPTQ 校准量化
 
@@ -320,7 +325,11 @@ miniserve/
       --out /root/models/Qwen2.5-1.5B-W4A16-GPTQ --group-size 128 --calib-size 512
   python benchmarks/bench_quant.py --quant-dir /root/models/Qwen2.5-1.5B-W4A16-GPTQ --tag w4a16
   ```
-- **待补 GPU 数据**：GPTQ 的 perplexity（目标从 RTN 的 +23.7% 压到个位数）与贪心一致率。
+- **GPU 实测**（512 token 校准、group 128，校准耗时 408.8 s）：
+  ppl 37.3472（RTN，+23.69%）→ **30.6374（+1.47%）**；贪心一致 40/256 → **142/256**；
+  TPOT 5.22 → 5.15 ms、吞吐 1231.6 → 1271.5 tok/s、peak 不变（1982 MB）。
+  过程中修了三个坑：Hessian 必须常驻 CPU（单层 321MB 会 OOM）、块外补偿改成一次 GEMM
+  （与逐列更新等价、快两个数量级）、Hessian 求逆优先 fp32（3080Ti fp64 只有 1/64）。
 
 ### 9.4 Speculative decoding（贪心版）
 
@@ -333,4 +342,15 @@ miniserve/
   仍与 target 逐位一致 / truncate 回滚 / γ=1 退化）。
 - **基准脚本**：`benchmarks/bench_speculative.py --target ... --draft ... --gamma 4`
   输出接受率、加速比、与基线逐 token 一致率到 `benchmarks/results/speculative.json`。
-- **待补 GPU 数据**：`Qwen2.5-1.5B`（target） + `Qwen2.5-0.5B`（draft）的 α 与端到端加速比。
+- **GPU 实测**（target 1.5B + draft 0.5B，4 条 prompt × 16 token，γ=2/3/4 扫描）：
+
+  | γ | 接受率 α | tokens/target 前向 | 加速比 | 与基线一致 |
+  |---|---|---|---|---|
+  | 2 | 0.7091 | 0.947 | 0.556 | 4/4 |
+  | 3 | 0.6515 | 1.104 | 0.560 | 4/4 |
+  | 4 | 0.5974 | 1.233 | 0.557 | 4/4 |
+
+- **诚实结论**：贪心正确性完美（4/4 逐位一致），但**加速比 0.56，没跑快**。不是接受率
+  的问题（γ=2 有 71%），是当前实现的 draft 走 eager 逐 token 前向，每次前向 ~40ms
+  launch 固定开销；16 token 输出 draft 要前向 ~19 次，超过省下的 target 前向（16→10.8）。
+  要真加速需要 ① draft 也走 CUDA Graph、② 采样 kernel 批量化（Phase 9 已知不足）。

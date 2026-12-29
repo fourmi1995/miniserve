@@ -19,10 +19,11 @@
 | Phase 2 | Paged KV Cache（block allocator + 块表） | 已完成（GPU 验证 + 显存实验） |
 | Phase 3 | continuous batching / chunked prefill / 抢占 | 已完成（GPU 验证 + 吞吐对照） |
 | Phase 4 | Triton kernel：RMSNorm、融合 RoPE/SwiGLU、split-KV flash decoding | 已完成（GPU 验证 + 消融） |
-| Phase 5 | W4A16 权重量化（+ int8 KV 规划中） | 已完成（GPU 验证 + 精度评估） |
+| Phase 5 | W4A16 权重量化（+ GPTQ 校准 + int8 KV） | 已完成（GPU 验证 + 精度评估） |
 | Phase 6 | FastAPI SSE 服务、HTTP 并发曲线、三方对照（MiniServe / HF / vLLM） | 已完成（服务 + 压测 + vLLM 对照） |
 | Phase 7 | varlen prefill attention kernel（一次 kernel 算完整个 packed batch） | 已完成（GPU 验证 + TTFT 13.4×） |
 | Phase 8 | decode CUDA Graph（按 batch size 1..32 各捕获一张图） | 已完成（GPU 验证 + TPOT 5.3×） |
+| Phase 9 | 可选项：GPTQ 校准 / int8 KV / prefix cache / 投机解码 | 已完成（GPU 实测，投机解码只过正确性、未加速） |
 
 **已验证**（RTX 3080Ti，Qwen2.5-1.5B-Instruct，fp16）：
 
@@ -139,11 +140,11 @@ Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索�
 | 权重张量总量 | 3.09 GB | 1.61 GB |
 | 其中量化层 | — | qweight+scales 644 MB（112 层） |
 | 显存 peak alloc（加载 + 评测，含图） | 3814 MB | 1982 MB（**−48%**） |
-| perplexity（固定中文文本） | 30.19 | 37.34（**+23.7%**） |
-| 8×32 tok 贪心一致 | — | 0/8 序列、40/256 token |
-| TTFT（batch=8，含图） | 42.5 ms | 41.2 ms |
-| TPOT（batch=8，含图） | 7.05 ms | **5.22 ms（快 1.35×）** |
-| 吞吐（batch=8 并发，含图） | 955.1 tok/s | **1231.6 tok/s（+29.0%）** |
+| perplexity（固定中文文本） | 30.19 | 37.34（RTN，**+23.7%**）· **30.64（GPTQ，+1.5%）** |
+| 8×32 tok 贪心一致 | — | 0/8 序列、40/256 token（RTN）· **2/8、142/256（GPTQ）** |
+| TTFT（batch=8，含图） | 42.5 ms | 41.2 ms（RTN）/ **36.7 ms（GPTQ）** |
+| TPOT（batch=8，含图） | 7.05 ms | **5.22 ms（RTN，1.35×）** / **5.15 ms（GPTQ，1.37×）** |
+| 吞吐（batch=8 并发，含图） | 955.1 tok/s | **1231.6（+29%）** / **1271.5（+33%）**
 
 **CUDA Graph 开关四格对照**（同机同脚本，先开后关；图开关不改输出，两组 `outputs` 逐字节一致）：
 
@@ -153,6 +154,16 @@ Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索�
 | fp16，开图 | 42.53 | 7.05 | 955.11 |
 | w4a16，关图 | 40.19 | 44.79 | 179.12 |
 | w4a16，开图 | 41.17 | **5.22** | **1231.60** |
+| **w4a16 GPTQ，开图** | **36.72** | **5.15** | **1271.46** |
+
+**三个可选项的引擎级读数**（Phase 9，3080Ti 实测）：
+
+| 项 | 关闭 | 开启 | 结论 |
+|---|---|---|---|
+| **GPTQ 校准**（512 token，409s） | ppl +23.69% | **+1.47%** | 精度损失压到 1/16，速度不变 |
+| **KV int8**（batch=8） | KV 池 224 MB / TPOT 5.22 ms | **114 MB（−49%）/ 6.08 ms** | 显存换 16% 延迟，ppl 不变 |
+| **prefix cache**（512 token 前缀） | TTFT 91.9 ms | **30.9 ms（2.97×）** | 输出逐字节一致 |
+| **投机解码**（1.5B target + 0.5B draft） | — | α 0.60~0.71、加速比 **0.56** | 输出 4/4 逐位一致，但当前实现没加速（原因见 docs/benchmark.md §9.4） |
 
 ### 量化 GEMM kernel（v2）
 
@@ -246,8 +257,21 @@ sector；N 小的层 CTA 数不足。要赢需要 cutlass 级别的 B 经 smem +
 - **基准环境提示**：这台机器的 GPU 上出现过第三方挖矿进程（`bzminer`），会把所有读数
   拖慢 2.6~3.3×。上表是在确认 `nvidia-smi` 干净（0% / 1MiB）后测的。
 
-→ **下一步如果要把量化故事讲完**：换 GPTQ 式校准（Hessian / 逐层重建），或改成
-per-group 非对称（带 zero-point），这两条都在 `docs/plan.md` 的可选项里。
+→ **量化故事讲完了**：GPTQ 校准已实现并实测 —— ppl 37.35（+23.7%）→ **30.64（+1.47%）**，
+贪心一致 40/256 → **142/256**，见 `docs/benchmark.md` §9.1。
+
+### Phase 9 可选项（3080Ti 实测）
+
+| 项 | 结果 | 一句话 |
+|---|---|---|
+| **GPTQ 校准** | ppl +23.69% → **+1.47%**；贪心 40 → 142/256 | 精度问题解决，速度不变（5.15 ms） |
+| **int8 KV cache** | KV 池 224 → **114 MB（−49%）**；TPOT 5.22 → 6.08 ms | 省一半 KV 显存，代价是 16% 延迟；ppl 不变 |
+| **prefix cache** | TTFT 91.9 → **30.9 ms（2.97×）** | 512 token 共享前缀；输出逐字节一致 |
+| **投机解码** | α 0.60~0.71；加速比 **0.56** | 输出 4/4 逐位一致（算法正确），但 draft 走 eager 有 ~40ms launch 开销，**没加速**（见 §9.4 诚实归因） |
+
+所有脚本都在 `benchmarks/` 下（`bench_prefix_cache.py`、`bench_speculative.py`、
+`bench_quant.py --kv-dtype int8`、`scripts/gptq_calibrate.py`），详见
+[docs/benchmark.md](docs/benchmark.md) §9。
 
 ## Phase 7：varlen prefill attention kernel
 
