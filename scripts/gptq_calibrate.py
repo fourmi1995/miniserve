@@ -101,9 +101,12 @@ def collect_hessians(
             h = hessians.get(key)
             x2 = x.detach().reshape(-1, x.shape[-1]).float()       # [N, in]
             if h is None:
-                hessians[key] = torch.zeros(x2.shape[-1], x2.shape[-1], device=device)
+                # Hessian 常驻 CPU：112 层 × in² × 4B 在 down_proj（in=8960）上
+                # 单层就 321MB，全放 GPU 会直接 OOM（12GB 装不下）。
+                hessians[key] = torch.zeros(x2.shape[-1], x2.shape[-1])
                 counts[key] = 0
-            hessians[key] += 2.0 * (x2.T @ x2)
+            # 每次前向的 fp32 外积临时张量仍留在 GPU（算完即拷回 CPU 累加）
+            hessians[key] += (2.0 * (x2.T @ x2)).to("cpu")
             counts[key] += x2.shape[0]
         return orig_linear(x, bias, name=name)
 
@@ -175,13 +178,15 @@ def main() -> None:
     for name, t in weights.items():
         is_linear = name.startswith("layers.") and any(name.endswith(s) for s in QUANT_SUFFIXES)
         if is_linear and t.ndim == 2 and t.shape[1] % args.group_size == 0 and name in hessians:
+            # Hessian 常驻 CPU 省显存，量化这一层时再搬到权重所在设备
             qw, sc = gptq_quantize(
-                t, hessians[name],
+                t, hessians[name].to(t.device),
                 group_size=args.group_size, damp=args.damp,
             )
             quant_tensors[f"w4a16.{name}.qweight"] = qw.cpu()
             quant_tensors[f"w4a16.{name}.scales"] = sc.cpu()
             quantized_layers.append(name)
+            del hessians[name]          # 用完即弃：8960² 的层单份就 321MB
         else:
             fp16_tensors[name] = t.detach().cpu().to(torch.float16)
 

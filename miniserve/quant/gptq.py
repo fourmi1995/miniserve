@@ -102,23 +102,25 @@ def gptq_quantize(
 
     q_all = torch.zeros(out_features, in_features, dtype=torch.int8, device=device)
 
-    # 按 blocksize 分块，块内逐列：量化 → 除以对角元 → 补偿块内剩余列；
-    # 块结束后把累积误差一次性补偿到块外的所有剩余列（与逐列补偿数学等价，
-    # 但把「块外更新」合并成一次 rank-k 更新，CPU/GPU 都更快）。
+    # 论文 Algorithm 1 的分块推进：
+    #   块内逐列 → 量化后把误差按 U[j, :] 摊到「同块剩余列」（rank-1 精确更新）
+    #   块结束 → 用一次 GEMM 把整块的累积误差摊到「块外所有剩余列」
+    # 两种写法的数学结果完全等价（逐列全量更新只是把块外那部分也逐列做了），
+    # 但块外更新合并成矩阵乘后 GPU 上快两个数量级（8960 次小 kernel → 70 次 GEMM）。
     for b0 in range(0, in_features, blocksize):
         b1 = min(b0 + blocksize, in_features)
+        errs = torch.zeros(out_features, b1 - b0, dtype=w.dtype, device=device)
         for j in range(b0, b1):
-            g = j // group_size
             s = scales_flat[:, j]                                  # [out]
             q = torch.clamp(torch.round(w[:, j] / s), -8, 7)
             q_all[:, j] = q.to(torch.int8)
             err = (w[:, j] - q * s) / U[j, j]                      # [out]
-            if j + 1 < in_features:
-                # rank-1 补偿：把第 j 列的量化误差按 H⁻¹ᐟ² 的对应行摊到
-                # 所有尚未量化的列（含跨 group 边界）。这里直接逐列全量
-                # 更新，与论文「块内缓存、块尾批量更新」数学等价（CPU 上
-                # tiny 层规模足够小，不需要做 rank-k 分块优化）。
-                w[:, j + 1:] -= err[:, None] * U[j, j + 1:][None, :]
+            errs[:, j - b0] = err
+            if j + 1 < b1:
+                w[:, j + 1:b1] -= err[:, None] * U[j, j + 1:b1][None, :]
+        if b1 < in_features:
+            # 块内所有列的误差一次性补偿到块外（含跨 group 边界）
+            w[:, b1:] -= errs @ U[b0:b1, b1:]
 
     packed = _pack_int4(q_all)
     return packed, scales.to(torch.float16).contiguous()
