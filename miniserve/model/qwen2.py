@@ -448,8 +448,8 @@ class Qwen2ForCausalLM:
             if use_flash:
                 # 1) 一次向量化写入：把 N 条 seq 的 (block, slot) 一起写进分页池
                 #    k: [N, n_kv, hd] -> pool.keys[layer, block, slot, n_kv, hd]
-                pool.keys[layer_idx, write_block, write_slot] = k
-                pool.values[layer_idx, write_block, write_slot] = v
+                #    统一走 pool.write_kv：int8 池在写入点量化（全张量操作，可捕获）
+                pool.write_kv(layer_idx, write_block, write_slot, k, v)
                 # 2) 一次调用：所有 sequence、所有 head、按 KV block 切分并行
                 # static_decode 时传静态 max_blocks —— 否则 max_blocks 依赖
                 # seq_lens.max().item()（host 同步 + 随数据变化），图捕获不住。
@@ -458,20 +458,22 @@ class Qwen2ForCausalLM:
                     bt, lens,
                     n_rep=n_rep, block_size=block_size,
                     sm_scale=1.0 / math.sqrt(hd),
+                    k_scales=pool.k_scales[layer_idx] if pool.is_int8 else None,
+                    v_scales=pool.v_scales[layer_idx] if pool.is_int8 else None,
                     max_blocks=static_max_blocks if static_decode is not None else None,
                 )                                             # [N, n_head, hd]
                 attn_out = out.reshape(T, n_head * hd)
             elif use_varlen:
                 # 1) 一次向量化写入：T 个 token 的 (block, slot) 一起写
-                #    k: [T, n_kv, hd] -> pool.keys[layer, block, slot, n_kv, hd]
-                pool.keys[layer_idx, write_block_t, write_slot_t] = k
-                pool.values[layer_idx, write_block_t, write_slot_t] = v
+                pool.write_kv(layer_idx, write_block_t, write_slot_t, k, v)
                 # 2) 一次调用：整个 packed batch（含混合 prefill/decode）的 causal attention
                 out = ops.paged_varlen_attn(
                     q.contiguous(), pool.keys[layer_idx], pool.values[layer_idx],
                     bt, lens, cu_t, pos_t,
                     n_rep=n_rep, block_size=block_size,
                     sm_scale=1.0 / math.sqrt(hd),
+                    k_scales=pool.k_scales[layer_idx] if pool.is_int8 else None,
+                    v_scales=pool.v_scales[layer_idx] if pool.is_int8 else None,
                 )                                             # [T, n_head, hd]
                 attn_out = out.reshape(T, n_head * hd)
             else:

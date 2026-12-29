@@ -97,6 +97,13 @@ class CacheConfig:
     block_size: int = 16
     num_gpu_blocks: int = 0  # 0 表示按可用显存自动计算
     dtype: str = "float16"
+    # KV 存储精度："float16" | "int8"。int8 采用块级 per-(block, slot, head) scale：
+    # 对每个 (物理块, 槽位, kv head) 记一个 fp16 amax scale，量化误差上界 ~1/127 相对幅度，
+    # 换取 KV 显存约减半（scales 的额外开销是 head_dim 分之一量级）。
+    kv_dtype: str = "float16"
+    # 是否启用 prefix cache（块共享 + 引用计数）。默认关，供消融对照；
+    # 开启后相同 prompt 前缀的请求复用已算好的 KV 块，省 prefill 计算与块占用。
+    enable_prefix_cache: bool = False
 
     @staticmethod
     def estimate_num_blocks(

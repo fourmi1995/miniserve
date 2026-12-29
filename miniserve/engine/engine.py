@@ -48,6 +48,8 @@ class LLMEngine:
             block_size=config.cache.block_size,
             dtype=self.dtype,
             device=self.device,
+            kv_dtype=config.cache.kv_dtype,
+            enable_prefix_cache=config.cache.enable_prefix_cache,
         )
         self.scheduler = Scheduler(config.scheduler, self.kv_pool)
         self._next_seq_id = 0
@@ -96,6 +98,7 @@ class LLMEngine:
         bytes_per_block = PagedKVCache.bytes_per_block(
             self.config.model.num_hidden_layers, self.config.model,
             self.config.cache.block_size, self.dtype,
+            kv_dtype=self.config.cache.kv_dtype,
         )
         budget = int(free_bytes * 0.8)
         return max(16, budget // bytes_per_block)
@@ -118,7 +121,18 @@ class LLMEngine:
             eos_token_id=eos_token_id,
         )
         self._next_seq_id += 1
-        seq.kv = self.kv_pool.allocate_sequence()
+        # prefix cache：开启且池支持时，先查可共享的完整块前缀。命中的块已被
+        # match_prefix 逐块 retain，allocate_sequence 直接预填块表；
+        # num_computed_tokens 置为共享 token 数，调度器/前向会自动跳过这段
+        # prefill（KV 已在池里，位置对得上）。命中 0 时与未开启行为完全一致。
+        if self.config.cache.enable_prefix_cache and isinstance(self.kv_pool, PagedKVCache):
+            blocks, n_shared = self.kv_pool.match_prefix(list(prompt_ids))
+            seq.kv = self.kv_pool.allocate_sequence(
+                shared_blocks=blocks, shared_tokens=n_shared
+            )
+            seq.num_computed_tokens = n_shared
+        else:
+            seq.kv = self.kv_pool.allocate_sequence()
         self.scheduler.add(seq)
         return seq
 
@@ -222,6 +236,13 @@ class LLMEngine:
                     seq.kv.free()
                 self.scheduler.finish(seq)
                 seq.kv = None
+
+        # 5) prefix cache：把本 step 写满的完整块登记进池的 prefix index
+        #    （必须在 KV 写完、seq_len 推进之后做；token_ids 此时已含本 step 的 token）
+        if self.config.cache.enable_prefix_cache and isinstance(self.kv_pool, PagedKVCache):
+            for seq in step.seqs:
+                if seq.kv is not None:
+                    self.kv_pool.register_prefix(seq.token_ids, seq.kv)
 
         r.step_ms = (time.perf_counter() - t0) * 1000
         return r

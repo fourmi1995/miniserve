@@ -13,6 +13,7 @@ from .outputs import GenerationOutput, StepResult
 from .scheduler import Scheduler, ScheduledStep
 from .sequence import Sequence, SequenceStatus
 from .serial import LLMEngine as SerialLLMEngine
+from .speculative import SpeculativeDecoder, SpeculativeStats
 
 __all__ = [
     "LLMEngine",
@@ -23,4 +24,6 @@ __all__ = [
     "ScheduledStep",
     "Sequence",
     "SequenceStatus",
+    "SpeculativeDecoder",
+    "SpeculativeStats",
 ]

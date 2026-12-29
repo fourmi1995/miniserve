@@ -69,6 +69,8 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--no-cuda-graph", action="store_true",
                     help="关闭 decode 阶段的 CUDA Graph（消融对照用）")
+    ap.add_argument("--kv-dtype", choices=["float16", "int8"], default="float16",
+                    help="KV cache 存储精度（int8 测 KV 量化后的 ppl / 显存 / TPOT）")
     ap.add_argument("--compare", action="store_true",
                     help="合并 quant_fp16.json 与 quant_w4a16.json 出对比表")
     args = ap.parse_args()
@@ -137,6 +139,7 @@ def main():
                        dtype="float16", device="cuda", use_cuda_graph=use_graph)
     cfg.cache.block_size = 16
     cfg.cache.num_gpu_blocks = 512
+    cfg.cache.kv_dtype = args.kv_dtype
     eng = LLMEngine(cfg, model)
     load_s = time.perf_counter() - t0
 
@@ -156,6 +159,7 @@ def main():
     payload = {
         "tag": tag,
         "use_cuda_graph": use_graph,
+        "kv_dtype": args.kv_dtype,
         "load_s": round(load_s, 2),
         "ppl": round(p, 4),
         "ttft_ms": round(statistics.median(s.ttft_ms for s in seqs), 2),
@@ -165,8 +169,8 @@ def main():
         "kv_pool_mb": round(eng.kv_pool.kv_bytes() / 1024**2, 1),
         "outputs": outs,
     }
-    print(f"[{tag}] graph={use_graph} ppl={p:.4f} load={load_s:.1f}s thr={total_out/wall:.1f} "
-          f"tpot={payload['tpot_ms']:.1f}ms peak={peak:.0f}MB", flush=True)
+    print(f"[{tag}] graph={use_graph} kv={args.kv_dtype} ppl={p:.4f} load={load_s:.1f}s "
+          f"thr={total_out/wall:.1f} tpot={payload['tpot_ms']:.1f}ms peak={peak:.0f}MB", flush=True)
     out = Path(args.out or res_dir / f"quant_{tag}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -499,13 +499,16 @@ if TRITON_AVAILABLE:
     @triton.jit
     def _varlen_attn_kernel(
         Q, K, V, BT, SL, POS, SIDX, OUT,
+        KS, VS,
         stride_qt, stride_qh,
         stride_kb, stride_ks, stride_kh,
         stride_vb, stride_vs, stride_vh,
         stride_btn, stride_btb,
         stride_on, stride_oh,
+        stride_sb, stride_ss, stride_sh,
         n_rep,
         sm_scale,
+        IS_INT8: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
@@ -535,6 +538,13 @@ if TRITON_AVAILABLE:
             k = tl.load(
                 K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :]
             ).to(tl.float32)
+            if IS_INT8:
+                # 与 _flash_decode_split_kernel 相同：scale 布局
+                # [num_blocks, block_size, n_kv]，stride 与 KV 不同，单独传
+                ks = tl.load(
+                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                ).to(tl.float32)
+                k = k * ks[:, None]
             qk = tl.sum(q[None, :] * k, axis=1) * sm_scale
 
             # 两个 mask 缺一不可：
@@ -553,6 +563,11 @@ if TRITON_AVAILABLE:
             v = tl.load(
                 V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :]
             ).to(tl.float32)
+            if IS_INT8:
+                vs = tl.load(
+                    VS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                ).to(tl.float32)
+                v = v * vs[:, None]
             acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
             m_i = m_new
 
@@ -574,12 +589,18 @@ def paged_varlen_attn(
     n_rep: int,
     block_size: int,
     sm_scale: float,
+    k_scales: Optional[torch.Tensor] = None,   # int8 KV 时 [num_blocks, block_size, n_kv_head]
+    v_scales: Optional[torch.Tensor] = None,
     use_triton: Optional[bool] = None,
 ) -> torch.Tensor:
     """变长批的 causal 分页 attention，返回 [T, n_head, head_dim]。
 
-    KV 已经在调用前写进分页池（`pool.keys[layer, wb, ws] = k`），这里只读不写，
+    KV 已经在调用前写进分页池（经 `pool.write_kv`），这里只读不写，
     所以不需要 materialize —— 这是相对「逐 sequence gather + matmul」的主要收益。
+
+    int8 KV：传 k_scales/v_scales（布局 [num_blocks, block_size, n_kv_head]，fp16），
+    kernel 内与 torch 回退里都先 `k.to(fp32) * scale` 反量化再算 attention，
+    与 paged_flash_decode 的 IS_INT8 做法一致。
 
     torch 回退路径语义与 kernel 完全一致（fp32 分数 / softmax / 累加、causal、GQA），
     用于 CPU 单测与无 Triton 环境。
@@ -602,15 +623,24 @@ def paged_varlen_attn(
         sidx = seq_indices.to(torch.int32).contiguous()
         qc = q.contiguous()
         out = torch.empty_like(qc)
+        is_int8 = k_scales is not None
+        if is_int8:
+            s_sb, s_ss, s_sh = k_scales.stride(0), k_scales.stride(1), k_scales.stride(2)
+        else:
+            s_sb = s_ss = s_sh = 0
         _varlen_attn_kernel[(n_tok, n_head)](
             qc, k_cache, v_cache, bt, sl, pos, sidx, out,
+            k_scales if is_int8 else k_cache,
+            v_scales if is_int8 else v_cache,
             qc.stride(0), qc.stride(1),
             k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
             v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
             bt.stride(0), bt.stride(1),
             out.stride(0), out.stride(1),
+            s_sb, s_ss, s_sh,
             n_rep,
             sm_scale,
+            IS_INT8=is_int8,
             BLOCK_SIZE=block_size,
             BLOCK_D=head_dim,
         )
@@ -628,6 +658,12 @@ def paged_varlen_attn(
         blocks = block_tables[i][:n_blk].tolist()
         k_i = k_cache[blocks].reshape(-1, n_kv, head_dim)[:seq_len]     # [seq, n_kv, hd]
         v_i = v_cache[blocks].reshape(-1, n_kv, head_dim)[:seq_len]
+        if k_scales is not None:
+            # int8 KV：gather 后乘回 scale 反量化（与 paged_flash_decode 回退一致）
+            ks_i = k_scales[blocks].reshape(-1, k_scales.shape[2])[:seq_len]
+            vs_i = v_scales[blocks].reshape(-1, v_scales.shape[2])[:seq_len]
+            k_i = (k_i.float() * ks_i[:, :, None])
+            v_i = (v_i.float() * vs_i[:, :, None])
         k_i = k_i.transpose(0, 1)                                       # [n_kv, seq, hd]
         v_i = v_i.transpose(0, 1)
         if n_rep > 1:

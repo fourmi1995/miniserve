@@ -210,7 +210,9 @@ def make_miniserve_cb_backend(model_path: str, dtype: str, device: str,
                               max_num_sequences: int = 32,
                               prefill_chunk_size: int = 512,
                               enable_chunked_prefill: bool = True,
-                              use_cuda_graph: bool = True):
+                              use_cuda_graph: bool = True,
+                              kv_dtype: str = "float16",
+                              prefix_cache: bool = False):
     from miniserve.config import EngineConfig, ModelConfig, SchedulerConfig
     from miniserve.model.loader import load_weights
     from miniserve.engine import LLMEngine
@@ -231,6 +233,8 @@ def make_miniserve_cb_backend(model_path: str, dtype: str, device: str,
     )
     cfg.cache.block_size = block_size
     cfg.cache.num_gpu_blocks = num_gpu_blocks
+    cfg.cache.kv_dtype = kv_dtype
+    cfg.cache.enable_prefix_cache = prefix_cache
     engine = LLMEngine.from_weights(cfg, weights)
 
     from transformers import AutoTokenizer
@@ -288,6 +292,8 @@ def benchmark(
     prefill_chunk_size: int = 512,
     enable_chunked_prefill: bool = True,
     use_cuda_graph: bool = True,
+    kv_dtype: str = "float16",
+    prefix_cache: bool = False,
 ) -> BenchResult:
     if backend == "hf":
         run, tokenizer, engine = make_hf_backend(model_path, dtype, device)
@@ -303,6 +309,7 @@ def benchmark(
             max_num_sequences=max_num_sequences, prefill_chunk_size=prefill_chunk_size,
             enable_chunked_prefill=enable_chunked_prefill,
             use_cuda_graph=use_cuda_graph,
+            kv_dtype=kv_dtype, prefix_cache=prefix_cache,
         )
     else:
         raise ValueError(f"未知 backend: {backend}")
@@ -392,6 +399,10 @@ def main() -> None:
     ap.add_argument("--no-chunked-prefill", action="store_true")
     ap.add_argument("--no-cuda-graph", action="store_true",
                     help="关闭 decode 阶段的 CUDA Graph（消融对照用）")
+    ap.add_argument("--kv-dtype", choices=["float16", "int8"], default="float16",
+                    help="KV cache 存储精度（int8 走 per-(token,head) scale 量化）")
+    ap.add_argument("--prefix-cache", action="store_true",
+                    help="开启 prefix cache（相同前缀的请求复用已算好的 KV 块）")
     args = ap.parse_args()
 
     res = benchmark(
@@ -412,6 +423,8 @@ def main() -> None:
         prefill_chunk_size=args.prefill_chunk_size,
         enable_chunked_prefill=not args.no_chunked_prefill,
         use_cuda_graph=not args.no_cuda_graph,
+        kv_dtype=args.kv_dtype,
+        prefix_cache=args.prefix_cache,
     )
     print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
     suffix = "_paged" if (args.backend == "miniserve" and args.paged) else ""

@@ -270,4 +270,67 @@ miniserve/
 - [x] Phase 6：SSE 服务 + 三方对照 + README/design.md/已知不足
 - [x] Phase 7（可选）：varlen prefill attention kernel（GPU 实测数据待补）
 - [x] Phase 8（可选）：decode CUDA Graph（按 batch size 1..32 各捕获一张图；TPOT 34→6ms，W4A16 路径也支持）
-- [ ] （可选）prefix cache、GPTQ 校准、int8 KV cache、speculative decoding
+- [ ] Phase 9（可选）：prefix cache / int8 KV cache / GPTQ 校准 / speculative decoding
+      —— 代码与本地测试已就绪（见下），GPU 实测数据待 3080Ti 上线后补
+
+---
+
+## 9. Phase 9 — 可选项（代码已落地，GPU 数据待补）
+
+> 这四个可选项的代码与本地（CPU）单测已写好并入库，**等 3080Ti 上线后直接跑脚本出数据**。
+> 每个都是独立开关，默认关，不影响既有基线。
+
+### 9.1 Prefix cache（块共享 + 引用计数）
+
+- **实现**：`BlockAllocator` 加 `refcounts` / `retain` / `release` / `revive` +
+  `set_on_allocate` 回调；`PagedKVCache` 用 `register_prefix(token_ids, seq)` 登记完整块
+  前缀（token 元组 → 物理块号），`match_prefix(prompt_ids)` 命中时 retain（块仍被引用）
+  或 revive（块已回空闲池但内容还在）；`engine.add_request` 命中后把 `num_computed_tokens`
+  设为共享长度、跳过这段 prefill。
+- **失效策略**：块 `release` 归零回池时**不删**前缀条目（缓存要跨请求复用）；
+  块被 `allocate()` 真正重写前由 `on_allocate` 回调删掉指向它的条目，不会读到脏块。
+- **开关**：`CacheConfig.enable_prefix_cache`（默认 False）；CLI `--prefix-cache`。
+- **本地测试**：`tests/test_prefix_cache.py` 7 用例（引用计数 / 注册命中 / 端到端输出一致 /
+  峰值块占用更低 / 抢占后共享块不丢）。
+- **待补 GPU 数据**：同前缀多请求下的 TTFT 降幅与块占用比值（`bench_engine.py --prefix-cache`）。
+
+### 9.2 int8 KV cache
+
+- **实现**：`CacheConfig.kv_dtype = "int8"`；`PagedKVCache` 存 int8 keys/values +
+  per-(block, slot, head) fp16 scale（`k_scales`/`v_scales`）；所有写入走 `write_kv()`
+  统一量化（全张量操作，可被 CUDA Graph 捕获）；`ops.paged_flash_decode` 与
+  `ops.paged_varlen_attn` 都加了 `IS_INT8` 分支在 kernel 内乘 scale 反量化。
+- **开关**：`CacheConfig.kv_dtype`；CLI `--kv-dtype int8`（`bench_engine.py` / `bench_quant.py`
+  / `miniserve.server.api`）。
+- **本地测试**：`tests/test_ops.py::test_paged_flash_decode_int8_kv_matches_torch`（GPU 跑）；
+  `PagedKVCache.bytes_per_block(..., kv_dtype="int8")` 与 `kv_bytes()` 已含 scale 字节。
+- **待补 GPU 数据**：fp16 / W4A16 / W4A16+KV int8 三行显存与 ppl 对照表
+  （`bench_quant.py --kv-dtype int8`）。
+
+### 9.3 GPTQ 校准量化
+
+- **实现**：`miniserve/quant/gptq.py::gptq_quantize`（Hessian 逆 Cholesky 误差补偿，
+  论文 Algorithm 1 的逐列形式）；`scripts/gptq_calibrate.py` 包装 `model._linear`
+  捕获校准集输入、累加 H = 2Σxxᵀ，逐层量化并**写出与 RTN 完全同格式的目录**
+  （`w4a16.safetensors` + `w4a16_meta.json`，`method: "gptq"`），`load_model_dir`
+  无需改动即可加载。
+- **用法**：
+  ```bash
+  python scripts/gptq_calibrate.py --model /root/models/Qwen2.5-1.5B-Instruct \
+      --out /root/models/Qwen2.5-1.5B-W4A16-GPTQ --group-size 128 --calib-size 512
+  python benchmarks/bench_quant.py --quant-dir /root/models/Qwen2.5-1.5B-W4A16-GPTQ --tag w4a16
+  ```
+- **待补 GPU 数据**：GPTQ 的 perplexity（目标从 RTN 的 +23.7% 压到个位数）与贪心一致率。
+
+### 9.4 Speculative decoding（贪心版）
+
+- **实现**：`miniserve/engine/speculative.py::SpeculativeDecoder`
+  （draft 猜 γ 个 → target 一次验证 → 逐位比对，不一致处用 target argmax 纠正；
+  全接受时补 1 个奖励 token；两边 KV 用 `SequenceKVCache.truncate()` 回滚到确认前缀）。
+  贪心解码下**不改变输出分布** —— 输出与 target 单独贪心逐位一致。
+- **统计**：`SpeculativeStats.acceptance_rate`（α）、`tokens_per_target_forward`。
+- **本地测试**：`tests/test_speculative.py` 4 用例（draft==target 全接受 / 扰动 draft
+  仍与 target 逐位一致 / truncate 回滚 / γ=1 退化）。
+- **基准脚本**：`benchmarks/bench_speculative.py --target ... --draft ... --gamma 4`
+  输出接受率、加速比、与基线逐 token 一致率到 `benchmarks/results/speculative.json`。
+- **待补 GPU 数据**：`Qwen2.5-1.5B`（target） + `Qwen2.5-0.5B`（draft）的 α 与端到端加速比。

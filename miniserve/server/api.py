@@ -268,7 +268,9 @@ def build_engine(model_dir: str, *, dtype: str = "float16", device: str = "cuda"
                  num_gpu_blocks: int = 0, block_size: int = 16,
                  max_num_sequences: int = 32, max_num_batched_tokens: int = 2048,
                  prefill_chunk_size: int = 512,
-                 use_cuda_graph: bool = True) -> LLMEngine:
+                 use_cuda_graph: bool = True,
+                 kv_dtype: str = "float16",
+                 prefix_cache: bool = False) -> LLMEngine:
     from ..config import EngineConfig, ModelConfig, SchedulerConfig
     from ..model.quant_loader import load_model_dir
 
@@ -287,6 +289,8 @@ def build_engine(model_dir: str, *, dtype: str = "float16", device: str = "cuda"
     )
     cfg.cache.block_size = block_size
     cfg.cache.num_gpu_blocks = num_gpu_blocks
+    cfg.cache.kv_dtype = kv_dtype
+    cfg.cache.enable_prefix_cache = prefix_cache
     return LLMEngine.from_weights(cfg, weights, quantized=quantized, quant_group_size=group_size)
 
 
@@ -308,6 +312,10 @@ def main() -> None:
     ap.add_argument("--prefill-chunk-size", type=int, default=512)
     ap.add_argument("--no-cuda-graph", action="store_true",
                     help="关闭 decode 阶段的 CUDA Graph（消融对照用）")
+    ap.add_argument("--kv-dtype", choices=["float16", "int8"], default="float16",
+                    help="KV cache 存储精度")
+    ap.add_argument("--prefix-cache", action="store_true",
+                    help="开启 prefix cache（相同前缀请求复用 KV 块）")
     args = ap.parse_args()
 
     engine = build_engine(
@@ -317,6 +325,8 @@ def main() -> None:
         max_num_batched_tokens=args.max_num_batched_tokens,
         prefill_chunk_size=args.prefill_chunk_size,
         use_cuda_graph=not args.no_cuda_graph,
+        kv_dtype=args.kv_dtype,
+        prefix_cache=args.prefix_cache,
     )
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
     app = create_app(engine, tokenizer)
