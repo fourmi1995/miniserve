@@ -12,8 +12,8 @@
 - 解包符号扩展（v2 的写法）：`((qw << s) >> 28)` —— int32 的 `>>` 是算术移位，
   负数高位自动补 1，一次移位就落到 `[-8, 7]`，不需要 `where(v >= 8, v - 16, v)`。
 
-Kernel v2（Phase 8.5）相对 v1 的三处改动
-----------------------------------------
+Kernel v2/v3（Phase 8.5）相对 v1 的改动
+--------------------------------------
 v1 是「按 k 元素取 int32」（每个 int32 被重复读 8 次、每次还要带 mask 的 gather）
 + 按元素 gather scale + 固定 16×16×32 tile。v2：
 1. **按 int32 读取 + `tl.interleave` 树解包**：`qw` tile 形状 [BLOCK_N, BLOCK_K//8]，
@@ -31,12 +31,20 @@ v1 是「按 k 元素取 int32」（每个 int32 被重复读 8 次、每次还�
      M≤16   → (16, 32, 128, warps=4, stages=3)
      16<M≤128 → (32, 32, 128, 4, 3)
      M>128  → (32, 32, 128, 4, 2)
-   实测（纯 GPU 时间，CUDA Graph 计时，含 fp16 cuBLAS 对照）：
-     gate_up M=1  28.6µs vs 67.8µs（**2.37×**）、M=8 28.6 vs 76.9（**2.69×**）、M=32 44.6 vs 91.5（2.05×）
-     qkv     M=1   9.5µs vs 19.7µs（**2.06×**）、M=8 9.5 vs 13.1（1.38×）
-     o_proj  M=8   7.8µs vs  7.2µs（0.92×）、down_proj M=8 42.6 vs 45.5（1.07×）
-   即「N 大的层（gate_up）w4a16 稳赢 2.4~2.7×，N 小的层基本打平」，M≥128 的 prefill 是
-   compute-bound，fp16 tensor core 略胜（0.85~0.95×）。
+4. **v3：scale 乘在累加器侧**（`acc += dot(x, v^T) * s`），比「先把 [BN,BK] 权重乘 scale
+   再 dot」每步少 4K 次 fp16 乘：down_proj（K=8960，70 个 k-step）快 12~31%，
+   gate_up/qkv/o_proj 基本不变。
+
+实测（纯 GPU 时间，CUDA Graph 计时，含 fp16 cuBLAS 对照）：
+   gate_up M=1 32µs vs 68µs（**2.10×**）、M=8 32 vs 82（**2.58×**）、M=32 46 vs 97（2.09×）
+   qkv     M=1 9.5µs vs 20µs（**2.11×**）；o_proj M=8 0.98×、down_proj M=8 1.29×
+   即「N 大的层（gate_up）w4a16 稳赢 2.1~2.6×，N 小的层基本打平」，M≥128 的 prefill 是
+   compute-bound，fp16 tensor core 略胜（0.88~0.95×）。
+
+**探针结论（瓶颈不在解包）**：同一 tiling 下只读权重 18.3µs（774 GB/s，峰值 912 的 85%），
+加 8 次移位 + 3 层 interleave 只多 1.8µs，而完整 GEMM 要 31.9µs —— 多出来的 12µs 花在
+`tl.trans` + mma 的 shared-memory 重排上。想再往上贴带宽要换 int4 tensor core
+（`mma.sync...s4`）或 cutlass，Triton 的 `tl.dot` 只支持到 int8，做不到。
 
 调用方式
 --------

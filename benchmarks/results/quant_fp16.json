@@ -1,11 +1,11 @@
 {
   "tag": "fp16",
   "use_cuda_graph": true,
-  "load_s": 7.8,
+  "load_s": 8.12,
   "ppl": 30.1934,
-  "ttft_ms": 40.42,
-  "tpot_ms": 7.07,
-  "throughput_tok_s": 960.63,
+  "ttft_ms": 42.53,
+  "tpot_ms": 7.05,
+  "throughput_tok_s": 955.11,
   "peak_mb": 3814.1,
   "kv_pool_mb": 224.0,
   "outputs": [
