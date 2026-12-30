@@ -138,6 +138,9 @@ def main() -> None:
     ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     ap.add_argument("--lm-head-int8", action="store_true",
                     help="lm_head 走 int8 per-row（与 quantize_w4a16.py 同口径）")
+    ap.add_argument("--calib-file", default=None,
+                    help="（O3）额外的校准语料：纯文本文件，按行/段落切（每行一段）；"
+                         "与内置 CALIB_TEXTS + workload prompts 合并后按 --calib-size 截断")
     args = ap.parse_args()
 
     from safetensors.torch import save_file
@@ -147,9 +150,15 @@ def main() -> None:
     device = torch.device(args.device)
     t0 = time.perf_counter()
 
-    # ---- 校准集：workload prompts + 固定文本，HF tokenizer 编码 ----
+    # ---- 校准集：workload prompts + 固定文本 (+ 外部 --calib-file)，HF tokenizer 编码 ----
     tok = AutoTokenizer.from_pretrained(args.model)
     texts = [p.text for p in build_prompts(n=8, seed=0)] + CALIB_TEXTS
+    if args.calib_file:
+        # O3：长语料（wikitext 等），一行一段，去掉空行
+        raw = Path(args.calib_file).read_text(encoding="utf-8", errors="ignore")
+        extra = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        texts = extra + texts
+        print(f"calib-file {args.calib_file}: {len(extra)} lines", flush=True)
     seqs = []
     total = 0
     for t in texts:
