@@ -212,7 +212,8 @@ def make_miniserve_cb_backend(model_path: str, dtype: str, device: str,
                               enable_chunked_prefill: bool = True,
                               use_cuda_graph: bool = True,
                               kv_dtype: str = "float16",
-                              prefix_cache: bool = False):
+                              prefix_cache: bool = False,
+                              cuda_graph_mixed: bool = True):
     from miniserve.config import EngineConfig, ModelConfig, SchedulerConfig
     from miniserve.model.loader import load_weights
     from miniserve.engine import LLMEngine
@@ -231,6 +232,7 @@ def make_miniserve_cb_backend(model_path: str, dtype: str, device: str,
         device=device,
         use_cuda_graph=use_cuda_graph,
     )
+    cfg.cuda_graph_mixed = 1 if cuda_graph_mixed else 0
     cfg.cache.block_size = block_size
     cfg.cache.num_gpu_blocks = num_gpu_blocks
     cfg.cache.kv_dtype = kv_dtype
@@ -297,6 +299,7 @@ def benchmark(
     temperature: float = 0.0,
     top_k: int = 0,
     top_p: float = 1.0,
+    cuda_graph_mixed: bool = True,
 ) -> BenchResult:
     if backend == "hf":
         run, tokenizer, engine = make_hf_backend(model_path, dtype, device)
@@ -313,6 +316,7 @@ def benchmark(
             enable_chunked_prefill=enable_chunked_prefill,
             use_cuda_graph=use_cuda_graph,
             kv_dtype=kv_dtype, prefix_cache=prefix_cache,
+            cuda_graph_mixed=cuda_graph_mixed,
         )
     else:
         raise ValueError(f"未知 backend: {backend}")
@@ -400,6 +404,8 @@ def main() -> None:
     ap.add_argument("--max-num-sequences", type=int, default=32)
     ap.add_argument("--prefill-chunk-size", type=int, default=512)
     ap.add_argument("--no-chunked-prefill", action="store_true")
+    ap.add_argument("--no-cuda-graph-mixed", action="store_true",
+                    help="关闭 O4 混合 step 图化（只图化纯 decode step）")
     ap.add_argument("--no-cuda-graph", action="store_true",
                     help="关闭 decode 阶段的 CUDA Graph（消融对照用）")
     ap.add_argument("--kv-dtype", choices=["float16", "int8"], default="float16",
@@ -430,6 +436,7 @@ def main() -> None:
         prefill_chunk_size=args.prefill_chunk_size,
         enable_chunked_prefill=not args.no_chunked_prefill,
         use_cuda_graph=not args.no_cuda_graph,
+        cuda_graph_mixed=not args.no_cuda_graph_mixed,
         kv_dtype=args.kv_dtype,
         prefix_cache=args.prefix_cache,
         temperature=args.temperature,
