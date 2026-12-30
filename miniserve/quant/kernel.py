@@ -219,9 +219,13 @@ def w8a16_linear(
     n = w8.shape[0]
 
     use = TRITON_AVAILABLE and x.is_cuda and (_TRITON_ON if use_triton is None else use_triton)
-    if use and k % 32 == 0:
+    if use and k % 128 == 0:
+        # 形状与 3080Ti 微基准对齐：lm_head decode（m=1, n=152064, k=1536）
+        # 实测 BN=64/128、BK=128、num_stages=3/4 比 BN=32/BK=32/stages=2 快 ~1.5×
+        # （原 32/32/2 是 0.87ms，fp16 cuBLAS 是 0.55ms）。tk 的 `w8` 是 int8，
+        # 相同字节带宽下 int8 应比 fp16 更快，所以 tile 要铺满 SM + 大 BK。
         BM = 16 if m <= 16 else 32
-        BN, BK = 32, 32
+        BN, BK = 64, 128
         out = torch.empty((m, n), dtype=x.dtype, device=x.device)
         has_bias = bias is not None
         bias_arg = bias if has_bias else scales
@@ -235,7 +239,7 @@ def w8a16_linear(
             out.stride(0), out.stride(1),
             HAS_BIAS=has_bias,
             BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK,
-            num_warps=4, num_stages=2,
+            num_warps=4, num_stages=3,
         )
         return out.reshape(*orig_shape[:-1], n)
 
