@@ -383,3 +383,22 @@ miniserve/
   165.3 → **62.6 ms（2.64×）**，prompt 2048 → 530.1 → **115.7 ms（4.58×）**。
 - **测试**：`tests/test_ops.py` 新增 4 例（多 tile 长 q_len 混合 prefill/decode、自动选型、
   int8 KV、tile 表布局）；3080Ti 全量 **95 passed**；本地 77 passed / 18 skipped。
+
+---
+
+## 11. O9（roadmap）· 杂项三项（非 2 次幂 / swap / 多请求投机）
+
+> 同为 `docs/roadmap.md` 的 O1~O9 清单；改的是 Phase 7 的算子守卫、`paged` 层的抢占
+> 策略、Phase 9 的投机解码。
+
+- **O9-a 非 2 次幂**：`ops._next_pow2` 补齐 `BLOCK_D/BLOCK_SIZE`，kernel 新增
+  `BLOCK_D_PAD / BLOCK_T`（真实长度）mask 所有 load/store（含 `PART_ACC` 的 store —
+  不 mask 会越界写）。`apply_rope` 的 `HALF` 同样补齐 + `HEAD_DIM_HALF` mask。
+- **O9-b swap 抢占**：`kv_cache.SwappedKV` + `SequenceKVCache.swap_out/swap_in`；
+  `Sequence.swapped_kv` / `reset_for_swap`；`SchedulerConfig.enable_swap`（默认 False）；
+  `Scheduler._preempt` 优先 swap、`schedule()` 收 waiting 前 `swap_in`。
+- **O9-c 多请求投机**：`SpeculativeDecoder.generate_batch(prompt_list, ...)` ——
+  target 验证步合并成一次 packed varlen 前向（`forward_packed(..., return_all_logits=True)`）。
+- **测试**：`test_ops.py` +5、`test_continuous_batching.py` +3、`test_speculative.py` +2 →
+  3080Ti 全量 **104 passed**（`--deselect ...test_concurrent_throughput_beats_serial`）；
+  本地 82 passed / 23 skipped。

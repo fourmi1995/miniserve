@@ -226,11 +226,20 @@
   引擎级测量每次 `load_weights` 会 OOM（KV 池占 80% 显存），要 `del engine +
   empty_cache()` 后再建下一个。
 
-### O9 · 杂项（P3）
+### O9 · 杂项（P3）—— **已完成**（2026-12-30，见 §2.14）
 
-- 无 swap：preemption 只有 recompute 型（简单但浪费算力）。
-- `block_size` / `head_dim` 必须是 2 的幂（`tl.arange` 硬约束），否则自动回退 torch。
-- 投机解码目前只支持单请求（batch=1 图）；多请求投机需要 batch 化 VerifyGraphRunner。
+- **无 swap**（preemption 只有 recompute 型）：已补 swap —— `SequenceKVCache.swap_out/
+  swap_in` + `SwappedKV`（CPU 快照）+ `SchedulerConfig.enable_swap`（默认 False，
+  保持 recompute 行为）；`_preempt` 在开启时走 swap（保留 `num_computed_tokens`），
+  waiting 重新收进 running 时先 `swap_in`。
+- **`block_size` / `head_dim` 必须是 2 的幂**（`tl.arange` 硬约束，否则自动回退 torch）：
+  已改为「补到 2 次幂 + 边界 mask」—— `_next_pow2` + kernel 的 `BLOCK_T / BLOCK_D_PAD`
+  （真实长度）参数；`paged_flash_decode` / `paged_varlen_attn`（逐 token 与 tiled）
+  / `apply_rope` 都支持非 2 次幂 head_dim / block_size 走 Triton。
+- **投机解码只支持单请求**：已加 `SpeculativeDecoder.generate_batch(prompt_list, ...)`
+  —— 多请求并行投机，每个 seq 独立猜/接受/回滚，只有 target 验证步合并成一次
+  packed varlen 前向（`forward_packed(..., return_all_logits=True)`）；
+  单请求路径不变（仍走 `VerifyGraphRunner` 图）。
 
 ---
 
@@ -642,6 +651,77 @@
   - 引擎级基准每个 prompt_len 新建 `LLMEngine` 会 OOM（KV 池按 free_bytes×0.8 估算，
     上一个 engine 还占着显存）→ `del engine + gc.collect() + torch.cuda.empty_cache()`。
 
+### 2.14 O9 · 杂项三项（非 2 次幂、swap、多请求投机）
+
+- **O9-a：非 2 次幂 head_dim / block_size 走 Triton**（不再是「只能回退 torch」）
+  - **问题**：`_is_pow2(block_size) and _is_pow2(head_dim)` 是 `paged_varlen_attn`
+    的硬守卫（`tl.arange` 要求长度为 2 的幂），Qwen2 系常见 head_dim=80（如
+    Qwen2-1.5B 的 128 没问题但其变体/Qwen1.5 的 80）会整段掉到 torch 回退（慢 ~10×）。
+  - **改法**：`ops._next_pow2(n)` 把 `BLOCK_D / BLOCK_SIZE` 补到 2 的幂，kernel 多加
+    两个 constexpr `BLOCK_T = 真实 block_size`、`BLOCK_D_PAD = 真实 head_dim`
+    （不传则等于 `BLOCK_SIZE / BLOCK_D`，保持旧行为）。kernel 内所有 load/store
+    对补出来的 padding 槽位用 `mask_t / mask_d` 屏蔽：
+    - `paged_flash_decode`：`q/k/v` 的 load + **`PART_ACC` 的 store 必须 mask**
+      （否则越界写相邻内存 → 单 seq 都算错，diff 2.5、甚至 inf）；int8 的 scale
+      load 也 mask。
+    - `paged_varlen_attn` 两条（逐 token + O8 tiled）：`offs_t/offs_d` 的 load/store 都 mask；
+      tiled 的 `tl.dot` 用 [BLOCK_M, BLOCK_D] / [BLOCK_D, ...] 补齐后的形状，padding 列
+      load 为 0 所以点积不受影响。
+    - `apply_rope`：`HALF = next_pow2(head_dim//2)`，真实长度 `HEAD_DIM_HALF` 做 mask。
+  - **测试**（`tests/test_ops.py` 新增 5 例）：`_next_pow2` 纯 CPU；decode
+    non-pow2（head_dim=80/block_size=12，GQA、多 seq、跨块）与回退一致；
+    decode non-pow2 + int8 KV；varlen non-pow2（逐 token 与 tiled 各一遍）；
+    RoPE head_dim=80。3080Ti：**16 passed**（原 11 + 5）。
+
+- **O9-b：preemption 支持 swap（可选，默认仍 recompute）**
+  - **问题**：抢占只有 recompute（释放 KV、`num_computed_tokens=0` 重新 prefill），
+    长上下文被抢占后要重算整段 prefill（贵）。
+  - **改法**：`cache/kv_cache.py` 新增 `SwappedKV`（dataclass：`seq_len / n_blocks /
+    keys / values / k_scales / v_scales / is_int8 / registered`）与
+    `SequenceKVCache.swap_out() -> SwappedKV`（`pool.keys[:, blocks].to("cpu",
+    copy=True)` 后 `free()` 归还物理块）/ `swap_in(data)`（按 `blocks_for(seq_len)`
+    重新 `allocate()` 再拷回）。
+    `Sequence.swapped_kv` + `reset_for_swap(swapped)`（**保留** `num_computed_tokens`）；
+    `SchedulerConfig.enable_swap: bool = False`（默认 false = 旧行为）；
+    `Scheduler._can_swap / _preempt` 开启时优先 swap，`schedule()` 的 waiting 环节把
+    swapped seq 收进 running 前先 `swap_in`。
+  - **测试**（`tests/test_continuous_batching.py` 新增 2 例）：
+    `test_swap_preemption_keeps_correctness`（enable_swap=True + 小块池 3 条并发强制抢占，
+    greedy 输出仍与 HF 一致）；`test_swap_out_swap_in_roundtrip`（prefill → swap_out →
+    中间别的 seq 占块写脏 → swap_in → 再 decode 的 logits 与不 swap 逐位一致，atol 1e-5）；
+    `test_scheduler_swap_preempt_keeps_progress`（swap 抢占保留进度、块表归零、
+    再调度时 swap_in 回来）。
+  - **踩坑**：`swap_out` 后块已归还，别的 seq 会 `allocate()` 覆写这些块（prefix index
+    的旧条目由 `on_allocate` 回调清掉，不会读到脏数据）；`swap_in` 前断言块表为空
+    （`swap_out` 的 `free()` 已 clear）；`swap_in` 的块数按 `data.seq_len` 重新算
+    （`n_blocks` 是 swap 时刻的块数，截断后可能不同，只搬 `min(need, data.n_blocks)` 个）。
+
+- **O9-c：投机解码多请求（batch 化 verify）**
+  - **问题**：`SpeculativeDecoder.generate` 只处理单个 prompt；多请求时只能逐条投机，
+    target 验证步每条都要读一遍权重。
+  - **改法**：新增 `SpeculativeDecoder.generate_batch(prompt_list, max_new_tokens,
+    eos_token_id=None)`（`n == 1` 直接委托 `generate`）：
+    - 每条 seq 独立维护 `base / pending / tl / outputs / stats`（与单请求 `generate`
+      的不变式一致）；
+    - prefill 合并：`target.forward_packed` + `draft.forward_packed` 各一次（packed
+      varlen，N 条 prompt 拼一起）；
+    - draft 猜候选仍按 seq 逐个 `_draft_step`（draft 是小模型、延迟受限，batch 化
+      收益小）；
+    - **target 验证合并**：把所有 seq 的 `[pending] + γ 候选` 拼成一次 packed varlen
+      前向 —— `forward_packed(..., return_all_logits=True)`（新增参数：不做
+      `last_indices` gather，返回全 T 位置的 logits → 逐位比对接受/拒绝）；
+    - 逐 seq 比对/接受/截断（`truncate`）/pending，与单请求路径同语义；
+    - 单请求仍走原 `generate`（含 `VerifyGraphRunner` 静态图）；多请求走 eager
+      （形状随 N、q_len 变，图捕获不了）。
+  - **测试**（`tests/test_speculative.py` 新增 2 例）：`generate_batch` 4 条不同长度
+    prompt（含扰动 draft、部分接受/拒绝）的输出与 target 单独贪心逐位一致；
+    `generate_batch` == 逐条 `generate`；块池全归还。
+
+- **整体验证**：本地 `pytest tests/ -q` → **82 passed / 23 skipped**
+  （`test_concurrent_throughput_beats_serial` 偶发抖动单独重跑可过）；
+  3080Ti `pytest tests/ -q --deselect ...test_concurrent_throughput_beats_serial` →
+  **104 passed**；`test_ops.py` 16 passed。
+
 ---
 
 ## 3. 后续安排（建议顺序与验收门槛）
@@ -653,10 +733,10 @@
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **完成**（混合图 TTFT 24~38×，§2.9） | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | **完成**（中文维基 4096 token：ppl 32.35 / +7.13%，优于英文 wikitext 40.14，仍不如 512-token 中文 30.64） | 校准集需同时匹配目标域 + 内容分布 | 结果落盘 + 文档同步 |
-| 6 | O6~O9 | **O6 完成**（HTTP 共享前缀 TTFT 9~10.6× + LRU 驱逐策略，§2.11）；**O7 完成**（logprobs 真值 + tools，§2.12）；**O8 完成**（tiled varlen kernel：引擎级 prefill 1024→2.64×、2048→4.58×，§2.13）；O9 未做 | 按需 | — |
+| 6 | O6~O9 | **全部完成**：O6（HTTP 共享前缀 TTFT 9~10.6× + LRU，§2.11）；O7（logprobs 真值 + tools，§2.12）；O8（tiled varlen：引擎级 prefill 1024→2.64×、2048→4.58×，§2.13）；O9（非 2 次幂走 Triton + swap 抢占 + 多请求投机，§2.14） | 按需 | — |
 
 **每项完成后的固定流水线**：
-本地 `pytest tests/ -q`（当前 77 passed / 18 skipped，`test_concurrent_throughput_beats_serial`
+本地 `pytest tests/ -q`（当前 82 passed / 23 skipped，`test_concurrent_throughput_beats_serial`
 与 `test_w4a16_group_size_choice_changes_fidelity` 偶发抖动可单独重跑）→ 推送 → 3080Ti `git pull`（先清掉未跟踪的
 `benchmarks/results/*.json`）→ 跑对应 bench → 把新指标写进 `benchmarks/results/*.json`
 与 `benchmark.md` / `design.md` / `plan.md` / 本文 → commit + push。

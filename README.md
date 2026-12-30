@@ -315,6 +315,21 @@ seq_len 1024 → **4.499 → 0.323 ms（13.9×）**。`tests/test_ops.py` 新增
 q_len 混合 prefill/decode、自动选型、int8 KV、tile 表布局），3080Ti 全量 **95 passed**。
 详见 [docs/roadmap.md](docs/roadmap.md) §2.13 / [docs/benchmark.md](docs/benchmark.md) §9.8。
 
+### O9（roadmap）：杂项三项 —— 非 2 次幂算子 / swap 抢占 / 多请求投机
+
+- **非 2 次幂 head_dim / block_size 走 Triton**：`ops._next_pow2` 补齐 `BLOCK_D /
+  BLOCK_SIZE`，kernel 用 `BLOCK_D_PAD / BLOCK_T`（真实长度）mask 所有 load/store
+  （`PART_ACC` 的 store 不 mask 会越界写）；`apply_rope` 的 `HALF` 同样补齐。
+  以前 `head_dim` 不是 2 的幂（如 80）整段注意力回退 torch，现在照走 Triton。
+- **preemption 支持 swap**（`SchedulerConfig.enable_swap`，默认 False 仍是 recompute）：
+  `SequenceKVCache.swap_out/swap_in` + `SwappedKV` 把 KV 挪 CPU 保留进度，
+  重新调度时拷回。
+- **投机解码多请求**：`SpeculativeDecoder.generate_batch(prompt_list, ...)` ——
+  每个 seq 独立猜/接受/回滚，target 验证步合并成一次 packed varlen 前向
+  （`forward_packed(..., return_all_logits=True)`）。
+- 测试新增 `test_ops.py` +5 / `test_continuous_batching.py` +3 / `test_speculative.py` +2，
+  3080Ti 全量 **104 passed**；详见 [docs/roadmap.md](docs/roadmap.md) §2.14。
+
 ## Phase 8：decode CUDA Graph
 
 Phase 7 之后 TTFT 压到 206ms，但 **TPOT 还卡在 45~49ms** —— 而 1.5B fp16 权重 3.3GB ÷

@@ -874,6 +874,7 @@ Phase 4 那组「attention 回退 vs kernel」的消融前提没被破坏。
   → **O8 已补上**（见下文「O8：tiled varlen prefill kernel」）。
 - **只支持 fp16 KV**：~~int8 KV cache 还没接进来~~ → 已接（`IS_INT8` 分支，O2）。
 - **`block_size` / `head_dim` 必须是 2 的幂**（`tl.arange` 的硬要求），否则自动回退 torch。
+  → **O9 已补**（见下文「O9：非 2 次幂 / swap / 多请求投机」）。
 - ~~**vLLM 对照尚未完成**~~ → Phase 6/7/8 已补全（见 benchmark.md §6）。
 
 ### O8：tiled varlen prefill kernel（BLOCK_M=64 + tl.dot）
@@ -914,6 +915,45 @@ K/V 每块被 `n_head` 个 program 各读一遍、没有 tensor core，长 promp
 - **实测（3080Ti）**：op 级 seq_len 1024 → 4.499 → **0.323 ms（13.9×）**；
   引擎级 prefill step（Qwen2.5-1.5B fp16，单条长 prompt）：prompt 1024 →
   **165.3 → 62.6 ms（2.64×）**，prompt 2048 → **530.1 → 115.7 ms（4.58×）**。
+
+### O9：非 2 次幂 / swap 抢占 / 多请求投机（三件杂项）
+
+**O9-a 非 2 次幂 head_dim / block_size 走 Triton**
+
+- `ops._next_pow2(n)`：≥ n 的最小 2 的幂。`paged_flash_decode` 与 `paged_varlen_attn`
+  的 `BLOCK_D / BLOCK_SIZE` 传补齐后的值，另加 constexpr `BLOCK_D_PAD = head_dim`、
+  `BLOCK_T = block_size`（不传时等于 BLOCK_D / BLOCK_SIZE，兼容旧调用）。
+- kernel 内 `mask_d = offs_d < BLOCK_D_PAD`、`mask_t = offs_t < BLOCK_T`：
+  - 所有 `q/k/v`（及 int8 的 `k_scales/v_scales`）的 load 带 mask、other=0；
+  - `PART_ACC` 的 store **必须 mask**（未 mask 时越界写相邻内存 → 单 seq 也算错，
+    实测 diff 2.5、甚至 inf，是这次最容易踩的坑）；varlen kernel 的 `OUT` store 同理；
+  - `qk` / causal 用真实 `block_size` 计算：`valid = ((bi * BLK_T + offs_t) < seq_len) & mask_t`；
+  - tiled kernel 的 `tl.dot` 用补齐后的 `[BLOCK_M, BLOCK_D]` 形状，padding 列 load=0，
+    点积不受影响。
+- `apply_rope`：`HALF = next_pow2(head_dim // 2)`，另传 `HEAD_DIM_HALF` 做 mask。
+
+**O9-b swap-on-preempt（可选，默认 recompute）**
+
+- `PagedKVCache` 新增 `SwappedKV`（dataclass）与
+  `SequenceKVCache.swap_out() -> SwappedKV`（`pool.keys[:, blocks].to("cpu", copy=True)`
+  + `free()` 归还块）/ `swap_in(data)`（按 `blocks_for(data.seq_len)` 重新 allocate 再拷回）。
+- `Sequence.swapped_kv` + `reset_for_swap(swapped)`（**保留** `num_computed_tokens`），
+  `SchedulerConfig.enable_swap: bool = False`；`Scheduler._preempt` 开启且能 swap 时走
+  swap，否则退 recompute；`schedule()` 的 waiting 循环把 swapped seq 收进 running 前
+  先 `swap_in`（`swap_out` 已 free 掉块，所以 `_fits` 看到的 `len(block_table)==0` 正好
+  就是需要重新申请的块数）。
+- 坑：`swap_out` 后块回 free list，别的 seq 会覆写 → prefix index 的旧条目由
+  `allocate()` 的 `on_allocate` 回调清掉（不会读到脏数据）；`swap_in` 前断言块表为空。
+
+**O9-c 多请求投机（`SpeculativeDecoder.generate_batch`）**
+
+- 每个 seq 独立维护 `base / pending / tl / outputs / stats`；prefill 合并为
+  `target.forward_packed + draft.forward_packed` 各一次；draft 猜候选仍逐 seq 调
+  `_draft_step`；**target 验证合并**为一次 packed varlen 前向
+  —— `forward_packed(..., return_all_logits=True)` 跳过 `last_indices` gather，
+  返回全 T 位置的 logits（逐位比对接受/拒绝）；之后逐 seq 比对/接受/truncate/pending。
+- 单请求 `generate` 不变（仍走 `VerifyGraphRunner` 图）；多请求形状随 N、q_len 变化，
+  不能捕获图 → 走 eager varlen（kernel 本就把 N 条并成一次 launch）。
 
 ---
 

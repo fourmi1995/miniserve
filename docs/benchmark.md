@@ -775,7 +775,34 @@ GQA + 跨块、自动选型、int8 KV、tile 表布局）→ 3080Ti `test_ops.py
 端到端 prefill 2.6~4.6×，attention 单算子 14×（模型其余部分摊薄）。当前平均 prompt
 ~60 token 时该优化基本不触发；吞吐型长 prompt 场景直接受益。
 
+### 9.9 O9 · 杂项三项（非 2 次幂 / swap / 多请求投机，3080Ti）
 
+O9 不是性能项，是**覆盖补全**（正确性 + 可选策略），没有新的吞吐 benchmark 数据。
+
+**O9-a 非 2 次幂 head_dim / block_size 走 Triton**
+- 旧行为：`_is_pow2(block_size) and _is_pow2(head_dim)` 不满足 → `paged_varlen_attn`
+  整段回退 torch；`paged_flash_decode` 补到 2 次幂但 `PART_ACC` store 越界（没 mask）。
+- 现行为：`_next_pow2` 补 BLOCK_D/BLOCK_SIZE，kernel 用 `BLOCK_T / BLOCK_D_PAD`
+  （真实长度）mask 所有 load/store。`test_ops.py` 新增 5 例：
+  `test_paged_flash_decode_non_pow2_matches_torch`、`..._non_pow2_int8_...`、
+  `test_paged_varlen_attn_non_pow2_matches_torch`（逐 token + tiled）、
+  `test_apply_rope_non_pow2_head_dim_matches_torch`、`test_next_pow2_helper`。
+  3080Ti：`test_ops.py` **16 passed**。
+
+**O9-b swap-on-preempt（`SequenceKVCache.swap_out/swap_in` + `SchedulerConfig.enable_swap`）**
+- 默认 `enable_swap=False`（recompute，行为不变）；开启后抢占时 KV 挪 CPU（`SwappedKV`）、
+  保留 `num_computed_tokens`，重新调度时 `swap_in` 拷回。
+- `tests/test_continuous_batching.py` 新增 3 例（swap 抢占 + HF 一致 / swap_out-in 往返
+  logits 一致 / scheduler 保留进度）。无性能数据（swap 是正确性/策略功能）。
+
+**O9-c 多请求投机（`SpeculativeDecoder.generate_batch`）**
+- 多请求并行猜测、接受/回滚，target 验证步合并为一次 packed varlen 前向
+  （`forward_packed(..., return_all_logits=True)`）。
+- `tests/test_speculative.py` 新增 2 例：`generate_batch` 4 条不同长度 prompt 的输出
+  与 target 贪心逐位一致；`generate_batch == 逐条 generate`。
+
+**全量回归**：本地 `82 passed / 23 skipped`；3080Ti
+`pytest tests/ -q --deselect ...test_concurrent_throughput_beats_serial` → **104 passed**。
 
 | 文件 | 内容 |
 |---|---|
