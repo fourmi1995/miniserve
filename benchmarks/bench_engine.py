@@ -294,6 +294,9 @@ def benchmark(
     use_cuda_graph: bool = True,
     kv_dtype: str = "float16",
     prefix_cache: bool = False,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
 ) -> BenchResult:
     if backend == "hf":
         run, tokenizer, engine = make_hf_backend(model_path, dtype, device)
@@ -322,7 +325,7 @@ def benchmark(
 
     from miniserve.sampling import SamplingParams
 
-    sampling = SamplingParams(temperature=0.0)
+    sampling = SamplingParams(temperature=temperature, top_k=top_k, top_p=top_p)
 
     def one_pass() -> List[RequestResult]:
         results: List[RequestResult] = []
@@ -403,6 +406,10 @@ def main() -> None:
                     help="KV cache 存储精度（int8 走 per-(token,head) scale 量化）")
     ap.add_argument("--prefix-cache", action="store_true",
                     help="开启 prefix cache（相同前缀的请求复用已算好的 KV 块）")
+    ap.add_argument("--temperature", type=float, default=0.0,
+                    help="采样温度（0=greedy；>0 走批量采样路径，O5 数据用）")
+    ap.add_argument("--top-k", type=int, default=0, help="top-k 采样（0=关）")
+    ap.add_argument("--top-p", type=float, default=1.0, help="top-p 采样（1.0=关）")
     args = ap.parse_args()
 
     res = benchmark(
@@ -425,6 +432,9 @@ def main() -> None:
         use_cuda_graph=not args.no_cuda_graph,
         kv_dtype=args.kv_dtype,
         prefix_cache=args.prefix_cache,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
     )
     print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
     suffix = "_paged" if (args.backend == "miniserve" and args.paged) else ""
