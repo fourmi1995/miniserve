@@ -395,6 +395,23 @@
 - **未做**：draft 更小（0.5B vs 3B 在跑、0.5B vs 7B/14B-GPTQ 需 fp16 放不下 12GB 的 7B 方案）；
   draft 也一次算多候选（draft 走 q_len>1 验证路）。
 
+- **draft 更小实测（3080Ti，2026-12-30，`benchmarks/results/speculative_3b.json`）**：
+  target 换 3B（draft 仍 0.5B），16 token γ=2/4：**speedup_vs_graph 0.854 / 0.848**
+  （1.5B 时 0.674）；64 token γ=4：**0.996**（1.5B 时 0.906）。α 0.60 / 0.40 / 0.37。
+  → 「draft 相对 target 更小 ⇒ 翻正」的趋势成立（越接近 1.0），但 12GB 卡装不下
+  7B fp16（15GB）；14B-GPTQ-Int4（9.4GB）没接（miniserve 的 `quant_loader` 只认
+  自己 `quantize_w4a16.py` 产出的 `w4a16.safetensors`，不认 HF GPTQ 目录）。
+- **64 token γ=4 的 `exact_match 3/4`（已定位：fp16 数值边界，不是逻辑 bug）**：
+  prompt 2 的第 33 个 token 处，pos=77 的两个候选 logits 是 **23.1875 vs 23.171875**
+  （差 1 个 fp16 ulp，近似并列）。baseline 的 decode 路径给 101068、spec 的 verify
+  路径给 101894。逐层对比 KV：spec 轨迹的 KV 与「干净 prefill」的最大绝对差
+  **0.043**（1 ulp 级，来自 prefill eager 路径与图内 varlen kernel 的归约顺序差），
+  在近似并列的 argmax 处翻转。验证：`prefill(ids45)` 的 KV 与 spec 轨迹 0..44 完全
+  一致（0 差）—— 轨迹本身没有污染；`_greedy_argmax` 改 fp32 只对「完全相等」的
+  真平局有效，对这个 case 不改结果（仍 3/4）。1.5B 的 7 组配置全 4/4。
+- **踩坑**：两 cache 对比 KV 时注意 prefix 共享（两条同前缀 seq 共享物理块 → 比较
+  数据会被对方覆写，看到假的「4.05 大差」）；要单 cache 顺序快照再比。
+
 ### 2.7 O2 / O4 / O5（lm_head int8 + CUDA Graph 分桶 + 批量采样）
 
 **O2 · `lm_head` int8 per-row**

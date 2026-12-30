@@ -633,10 +633,16 @@ target 一次验证 `[pending] + γ 个候选` → `VerifyGraphRunner`（1 条 s
 
 - 接受率掉得更快（3B 比 1.5B「更聪明」，0.5B draft 与它更不一致），16 token 下并没有比
   1.5B target 更好（0.78~0.85 vs 0.68~0.70）；64 token γ=4 到 **0.996**（几乎持平）。
-- **1 处不一致不是 bug**：该位置 top-2 logits 相等（fp16 都是 23.171875），eager 取
-  101894、verify q_len=5 图取 101068（23.1875）—— fp16 在 varlen 路与 eager 路累积顺序
-  不同导致的 tie 翻转。投机正确性「贪心逐位一致」在存在并列时会翻；测试用小模型 fp32
-  所以稳定 4/4。
+- **1 处不一致不是 bug（已定位，2026-12-30）**：prompt 2 的第 33 个 token 处（pos=77）
+  两个候选 logits 是 **23.1875 vs 23.171875**（差 1 个 fp16 ulp，近似并列）：baseline 的
+  decode 路径给 101068，spec 的 verify 路径给 101894。根因是 **KV 数值路径不同** ——
+  spec 的生成段 KV 由 verify（图内 varlen kernel）写，baseline 由 decode kernel 写，
+  两个 kernel 的归约顺序不同 ⇒ 同一前缀的 KV 最大差 ~0.043（1 ulp 级），在近似并列的
+  argmax 处翻转。已核实：`prefill(ids45)` 的 KV 与 spec 轨迹 0..44 **完全一致（0 差）**，
+  轨迹没有污染；`_greedy_argmax` 改 fp32 只对「完全相等」的真平局有效，对这个 case
+  不改结果（仍 3/4）。1.5B 的 7 组配置全 4/4。
+  （注：对比两条 cache 的 KV 时注意 prefix 共享 —— 同前缀的两条 seq 共享物理块，会被
+  对方覆写，看到假的 4.05 大差；要单 cache 顺序快照再比。）
 
 ### 9.5 O4 混合 step 图化（prefill / chunked prefill 也进图）
 

@@ -79,13 +79,14 @@ class SpeculativeOutput:
 
 
 def _greedy_argmax(logits: torch.Tensor) -> int:
-    """贪心 argmax，**在 fp32 上做** —— 解决 fp16 平局（tie）时 argmax 不确定。
+    """贪心 argmax，**在 fp32 上做** —— fp16 真平局（两个 logits 完全相等）时
+    CUDA 的 fp16 argmax reduction tie-break 不确定，fp32 下 torch 保证返回第一个
+    最大值（最小索引），与 baseline 的单 token decode 路径语义一致。
 
-    实测（3080Ti, 3B target，prompt 2 的 pos=77）：两个 token 的 fp16 logits 完全
-    相等（23.171875 == 23.171875）。CUDA 的 fp16 argmax reduction 在这种平局处
-    返回 101894，而 baseline 的单 token decode 路径返回 101068（= 最小索引）——
-    两条路径的 logits 数值一样，只是 tie-break 不同，表现为「投机输出与基线不一致」。
-    fp32 下 torch 的 argmax 保证返回第一个最大值的索引（最小索引），两条路径一致。
+    注：3B 64tok γ=4 那条 3/4 不一致**不是** tie-break 问题（那条的两个 logits
+    并不相等：23.1875 vs 23.171875，差 1 fp16 ulp）—— 根因是 KV 由 prefill（eager
+    路径）与 verify（图内 varlen kernel）两条不同 kernel 写入，数值差 ~0.04，
+    在几乎并列的 logits 处翻转了 argmax。这是 fp16 数值边界，见 roadmap §2.14 附注。
     """
     return int(logits.float().argmax())
 
