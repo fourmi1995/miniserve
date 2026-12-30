@@ -229,7 +229,7 @@ miniserve/
 5. **「抢占怎么做？选谁抢？」** → 讲解释放 KV（recompute）与换出到 CPU（swap）的代价对比，通常抢「最新到、已有 token 最少」的。
 6. **「CUDA Graph 在连续批处理里能用吗？」** → 用静态形状桶 + padding，代价是 padding 浪费与 graph 管理复杂度；说明你选了多少个 bucket。
 7. **「split-KV 的归约在哪里做？会不会引入新的瓶颈？」** → 归约需要一个额外的 kernel 或 atomics；讲你选的是 `tokens × head × split` 的 partial buffer + 二次归约，以及 split 数的选择依据。
-8. **「你和 vLLM 差多少？差在哪？」** → 给出实测比值（32 并发吞吐 1805 vs 2961 tok/s，1.64×；TPOT 10.8 vs 6.5 ms），然后归因：kernel 实现成熟度（torch.compile 算子融合）、调度粒度、没有做 CUDA Graph 全覆盖（含 prefill 的混合 step 仍 eager）。prefix cache 已补
+8. **「你和 vLLM 差多少？差在哪？」** → 给出实测比值（32 并发吞吐 1805 vs 2961 tok/s，1.64×；TPOT 10.8 vs 6.5 ms），然后归因：kernel 实现成熟度（torch.compile 算子融合）、调度粒度、以及 CUDA Graph 覆盖率（**O4 已补混合 prefill/decode step 图化**：TTFT 27~37 → 0.8~1.2 ms，24~38×；剩余差距主要在算子融合/调度细节）。prefix cache 已补
    （TTFT 2.97×），所以差距里这一项要说「有了但引擎级默认关」。能清楚说出差距来源，比「我快」更可信。
 9. **「如果只用 CPU 会怎样？」** → 简单谈瓶颈从带宽转成算力，以及为什么 Paged 分配在 CPU 上意义不同（更少的内核开销、更多依赖 KV 的结构布局）。
 10. **「这些优化里哪个最值得做？」** → 按你的实测收益排序回答。

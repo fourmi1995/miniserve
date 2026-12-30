@@ -113,9 +113,13 @@
   `tests/test_cuda_graph.py` 与投机 CPU 测试全绿。
 - **涉及文件**：`miniserve/engine/cuda_graph.py`、`miniserve/engine/engine.py`、
   `miniserve/model/qwen2.py`。
-- **结果（GPU 实测，见 §2.7）**：**已完成 1、2 两点** —— 分桶捕获（1/3/7/15/…/max_batch）
-  生效，replay 支持任意 batch（pad 到桶大小）；`max_blocks` 上限夹到池的实际块数。
-  **第 3 点混合 step 图化未做**（仍走 eager）。GPU pytest 62 passed。
+- **结果（GPU 实测，见 §2.7、§2.9）**：**1、2、3 全部完成**。
+  - 分桶捕获（1/3/7/15/…/max_batch）生效，replay 支持任意 batch（pad 到桶大小）；
+  - `max_blocks` 上限夹到池的实际块数；
+  - **混合 step 图化**（按总 token 数 T 分桶 + 行数固定 `max_batch` + 静态 `sidx` /
+    `last_indices` + 占位行写 scratch 块）：3080Ti A/B（`--no-cuda-graph-mixed` 对照）
+    **TTFT 27~37 ms → 0.8~1.2 ms（24~38×）**，TPOT +1.2~4.7%，吞吐 +2~5.5%，
+    b1/4/8/16 无回退；GPU pytest **79 passed, 1 deselected**（`test_cuda_graph.py` 5 passed）。
 
 ### O5 · 非 greedy 采样批量化（P2）
 
@@ -366,8 +370,10 @@
 - **改进**：`buckets = 1,3,7,15,…,max_batch`（2^k−1），`_pick_bucket(n)` 取最小 ≥n 的桶；
   replay 时 bucket−n 行用第 0 条 seq 的 cache 占位（同地址写覆盖无害），只返回前 n 行；
   pinned host 的 `input_ids/positions` 按 `[:n]` 写入再补 pad 行。
-- **结果**：GPU pytest **62 passed, 1 deselected**；bench_speculative 回归 γ=4 16 token：
-  spec 0.3773 s、vs 图 0.612、4/4（无回退，噪声内）。**混合 prefill/decode step 图化未做**。
+- **结果**：GPU pytest **79 passed, 1 deselected**（`test_cuda_graph.py` 5 passed）；
+  bench_speculative γ=4 16 token：spec 0.3773 s、vs 图 0.612、4/4（无回退，噪声内）。
+  **混合 step 图化**：见 §2.9。
+- **O4 混合 step 图化（§2.9）**：TTFT 27~37 ms → 0.8~1.2 ms（24~38×），TPOT +1.2~4.7%。
 - **踩坑**：
   - **分桶后 `g.input_ids_h.copy_(torch.tensor(input_ids))` 长度不匹配**
     → `RuntimeError: The size of tensor a (7) must match the size of tensor b (5) at
@@ -392,6 +398,41 @@
   后 1.07 ms/step → TPOT 8.33 ms。
   （`bench_engine.py` 新增 `--temperature/--top-k/--top-p`；结果落盘 `benchmarks/results/sampling_greedy.json` / `sampling_top_p.json`。）
 
+### 2.9 O4 · 混合 step（prefill + decode）图化
+
+- **问题**：只有「每条 seq 1 token」的纯 decode step 走 CUDA Graph；含 prefill /
+  chunked prefill 的 step 仍是 eager → 1.5B 28 层一次几十个 kernel launch，
+  高并发下 TTFT 27~37 ms 全被 launch 吃掉。
+- **改进**（`cuda_graph.py` / `model/qwen2.py` / `model/ops.py` / `engine.py`）：
+  - 形状固定：**行数 = `max_batch`**、**总 token 数 = T 桶**（`mixed_token_buckets`：
+    `chunk, chunk/2, chunk/4, 2^k 档`，上限 `min(chunk,64)`，`T < max_batch` 的桶跳过）；
+    真实 token 不够 T 的用**占位 token** 补（写专用 scratch 块、pos=0、sid×=最后一条
+    真实行，不污染真实请求的 KV）
+  - `paged_varlen_attn` 新增可选 `sidx` 参数：传**预建的静态 seq 归属索引**（每 token
+    属于第几条 seq），绕开 `n_seq>1` 时 `torch.repeat_interleave` 的 host 同步（捕获不住）；
+  - `forward_packed(static_varlen=...)` 新增 `last_indices` 静态张量，`hidden.index_select`
+    只对 `max_batch` 行算 lm_head（否则全 T 行 × 152k vocab logits）；
+  - `engine.step()`：混合 step 且「本 step 所有行都要采样」→ `replay_mixed(...)`；
+    否则退回 eager（chunked prefill 中间不采样的 chunk 仍走 eager）。
+  - `bench_engine.py` 新增 `--no-cuda-graph-mixed`（A/B 对照）。
+- **结果（3080Ti A/B，1.5B fp16，32 prompts × 64 token）**：
+
+  | 并发 | ON TTFT / TPOT / 吞吐 | OFF TTFT / TPOT / 吞吐 |
+  |---|---|---|
+  | 1 | **0.79 ms** / 6.01 / 165.7 | 27.08 / 5.93 / 157.0 |
+  | 4 | **0.94** / 7.24 / 548.4 | 31.03 / 7.10 / 526.6 |
+  | 8 | **1.06** / 7.75 / 1020.6 | 32.93 / 7.51 / 992.6 |
+  | 16 | **1.20** / 8.55 / 1869.4 | 36.77 / 8.17 / 1830.5 |
+
+  **TTFT 24~38×**（27~37 → 0.8~1.2 ms），TPOT +1.2~4.7%，吞吐 +2~5.5%，
+  b1/4/8/16 无回退；GPU pytest **79 passed, 1 deselected**（`test_cuda_graph.py` 5 passed）。
+- **踩坑**：
+  - 首版按 `(N, q_lens)` 枚举混合 shape → 形状爆炸（q_lens 组合无穷），废；
+  - `repeat_interleave` 在 `n_seq>1` host 同步 → 捕获失败 → 改静态 `sidx`；
+    顺带补 `sidx_t = None` 默认值（否则 eager varlen 路径 `UnboundLocalError`）；
+  - 拿 `max_blocks*block_size` 当 chunk 会捕获 T≈4096 巨图 → `mixed_token_buckets`
+    上限 `max(chunk,64)`。
+
 ---
 
 ## 3. 后续安排（建议顺序与验收门槛）
@@ -400,7 +441,7 @@
 |---|---|---|---|---|
 | 1 | O1 投机消掉纠正 token 单步 / draft 更小 | **pending 拼接完成**（§2.8），未达 ≥1.0；draft 更小待测（3B 在跑） | vs 开图基线 ≥ 1.0 | `exact_match 4/4` + `speedup_vs_graph ≥ 1` |
 | 2 | O2 量化 embed / lm_head | **lm_head 完成**（§2.7），embed 未做 | 权重再 −0.23 GB（已达成） | ppl 退化 ≤ 1%，TPOT 不回退 |
-| 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **分桶/上限完成**，混合 step 未做 | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
+| 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **完成**（混合图 TTFT 24~38×，§2.9） | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | **已试**（wikitext-2 4096 token 英文校准反而更差：ppl 40.14 vs 原 30.64） | 校准集需与目标域匹配 | 结果落盘 + 文档同步 |
 | 6 | O6~O9 | O6 并发数据完成（TTFT 10.8×、peak −82%，驱逐策略未做）；O7 已完成大部分；O8/O9 未做 | 按需 | — |

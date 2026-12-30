@@ -983,11 +983,17 @@ with torch.cuda.graph(gr, pool=self._pool, stream=stream):   # 3) 捕获
 
 - **只给纯 decode step 做图**：含 prefill 的混合 step 仍走 eager（vLLM 是把 prefill 分开跑，
   decode 永远走图）。当前 workload 下 prefill 每请求只占 1~2 step，影响有限。
+  → **已补（O4 混合 step 图化，见 `benchmark.md` §9.5）**：行数固定 `max_batch`、总 token 数
+  按 T 桶（`mixed_token_buckets`），占位 token 写专用 scratch 块、`sidx` / `last_indices`
+  静态张量进 `paged_varlen_attn` / `forward_packed`。3080Ti A/B：TTFT 27~37 ms →
+  **0.8~1.2 ms（24~38×）**，TPOT +1.2~4.7%，吞吐 +2~5.5%。
 - **按 batch size 线性捕获 1..32**：捕获 32 张图约需数秒（启动时一次），
   且 `max_batch` 随 `max_num_sequences` 线性涨；更大并发需要改成分桶（如 1,2,4,...,32 + padding）。
+  → **已改为 2^k−1 分桶**（`graph_buckets`：1,3,7,15,…,max_batch）。
 - **`cuda_graph_max_blocks` 写死 256**：等价于假设所有序列都 ≤4096 token，
   超过会在 replay 时 raise（当前 `max_model_len=4096` 一致，但换模型需要同步调）
   —— 而且 split 数固定为 8，短序列也会起 8 个 split（由 kernel 截断，算力有少量浪费）。
+  → **已从 `max_model_len / block_size` 推导并夹到池的实际块数**。
 - **采样非 greedy 时仍有逐条 `.item()`**：只批量化了 greedy 路径；temperature/top-p
   需要逐条采样并同步。
 - **vLLM 默认开图后仍比 MiniServe 快 1.64×**：来自 torch.compile / 算子融合、

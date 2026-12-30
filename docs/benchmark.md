@@ -27,6 +27,10 @@
 | 8 | 37.48 | 7.08 | 5.3× | 179.8 | 821.7 | 4.6× |
 | 16 | 38.41 | 7.54 | 5.1× | 262.0 | 1208.6 | 4.6× |
 
+> O4 混合 step 图化（含 prefill 的 step 也进图，`--no-cuda-graph-mixed` 对照）：TTFT
+> 全部从 27~37 ms 降到 **0.8~1.2 ms（24~38×）**，TPOT 基本持平（+1.2~+4.7%），吞吐
+> +2~5.5%，e2e p50 −1.6~5.5%，`b1/4/8/16` 无回退。见 §9.5。
+
 ### 总览 3 · 消融（batch=8，同一 workload，逐级打开）
 
 | 配置 | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | 相对上一行 |
@@ -603,6 +607,49 @@ target 一次验证 `[pending] + γ 个候选` → `VerifyGraphRunner`（1 条 s
   不同导致的 tie 翻转。投机正确性「贪心逐位一致」在存在并列时会翻；测试用小模型 fp32
   所以稳定 4/4。
 
+### 9.5 O4 混合 step 图化（prefill / chunked prefill 也进图）
+
+**问题**：此前只有「每条 seq 1 token」的纯 decode step 走 `CudaGraphRunner`；含 prefill
+的 step（一次喂 chunk 个 token）每天 1~2 个 step，仍是 eager → 每层几十次 kernel launch
+（1.5B 28 层，单 step CPU 侧 20~30 ms），高并发下 prefill 的 TTFT 全被 launch 吃掉。
+
+**设计**（`miniserve/engine/cuda_graph.py` / `qwen2.py` / `ops.py` / `engine.py`）：
+- **形状固定**：行数 = `max_batch`（每条 seq 一行），**总 token 数 = T 桶**（`mixed_token_buckets`：
+  `chunk, chunk/2, chunk/4, 2^k 档, 上限 min(chunk,64)`）；真实 token 不足 T 的部分用
+  占位 token 补到 T（写 **专用 scratch 块**、pos=0，不污染任何真实请求的 KV）；
+- 行归属用**预建的静态 `sidx` 张量**（每 token 属于第几条 seq），让 `paged_varlen_attn`
+  不再走 `torch.repeat_interleave`（那条路要 host 同步求输出长度，**捕获不住**）；
+- `forward_packed` 的 `static_varlen` 新增 `last_indices` 静态张量 → `hidden.index_select`
+  只对 `max_batch` 行算 lm_head（否则要算全 T 行 logits × 152k vocab）；
+- `engine.step()`：含 prefill 的混合 step 且「本 step 所有行都要采样」时走
+  `graph_runner.replay_mixed(...)`；否则退回 eager（chunked prefill 中间 chunk 不采样
+  的情况仍走 eager，这是保守但有必要的——否则 `index_select` 越界）。
+
+**A/B 实测**（3080Ti，Qwen2.5-1.5B fp16，miniserve-cb，32 prompts × 64 token，
+`--no-cuda-graph-mixed` 为 OFF，均开 CUDA Graph 与 chunked prefill）：
+
+| 并发 | ON TTFT / TPOT / 吞吐 | OFF TTFT / TPOT / 吞吐 |
+|---|---|---|
+| 1 | **0.79 ms** / 6.01 ms / 165.7 tok/s | 27.08 ms / 5.93 ms / 157.0 tok/s |
+| 4 | **0.94** / 7.24 / 548.4 | 31.03 / 7.10 / 526.6 |
+| 8 | **1.06** / 7.75 / 1020.6 | 32.93 / 7.51 / 992.6 |
+| 16 | **1.20** / 8.55 / 1869.4 | 36.77 / 8.17 / 1830.5 |
+
+- **TTFT 降 24~38×**（27~37 ms → 0.8~1.2 ms）：混合 step 的 prefill 从 eager 改成图上的
+  一次 replay，CPU launch 从几十 ms 降到亚毫秒；
+- **TPOT +1.2~4.7%**：混合 step 里粘在一起的 decode 行也在 `max_batch` 宽的形状里算（真实
+  行数少但形状按桶），单 step 多花一点；与 TTFT 的量级差比是九牛一毛；
+- 吞吐 +2~5.5%（e2e p50 −1.6~5.5%），b1/4/8/16 无回退。
+- **踩坑**：
+  - 第一版按 `(N, q_lens)` 枚举混合 shape → 形状爆炸（`q_lens` 组合无穷），废弃；
+  - `paged_varlen_attn` 的 `repeat_interleave` 在 `n_seq>1` 会 host 同步 → 图捕获失败，
+    改传静态 `sidx`（单 seq 时 `zeros` 已有）；并顺手修了 `sidx_t` 未定义（eager varlen
+    路径 `UnboundLocalError`）
+  - 拿 `max_blocks*block_size` 当 chunk 会捕获 T≈4096 的巨图 → `mixed_token_buckets`
+    上限卡到 `max(chunk, 64)`，并跳过 `T < max_batch` 的桶（捕获布局要求每行 ≥1 token）。
+
+**验证**：3080Ti 全量 `pytest` **79 passed, 1 deselected**；`tests/test_cuda_graph.py` 5 passed。
+
 ## 8. 原始数据索引
 
 | 文件 | 内容 |
@@ -629,3 +676,4 @@ target 一次验证 `[pending] + γ 个候选` → `VerifyGraphRunner`（1 条 s
 | `speculative_3b.json` | 3B target + 0.5B draft 的投机扫描（「draft 相对更小」假设验证） |
 | `quant_w4a16_lm8.json` | w4a16 RTN + `lm_head` int8 per-row（O2） |
 | `sampling_greedy.json` / `sampling_top_p.json` | bench_engine greedy vs `--temperature 0.8 --top-p 0.99`（O5） |
+| `cuda_graph_mixed.json` | O4 混合 step 图化 A/B（`--no-cuda-graph-mixed` 对照，b1/4/8/16） |
