@@ -1084,17 +1084,26 @@ target 的 argmax 覆盖 —— 结果与 target 单独贪心逐位一致。测�
 - `is_prefill=True` 的语义不只是「没有 cache」：是「q_len > 1，需要 causal mask」。
   验证 γ 个候选时 q_len=γ 且带 cache，必须走 is_prefill=True 分支，否则 mask 用错。
 
-**CUDA Graph**：三条前向都图化了 —— draft 逐 token 猜 / target 纠正·奖励单 token 前向走
-`CudaGraphRunner`（batch=1）；target 一次验证 γ 个候选走 `VerifyGraphRunner`
-（1 seq × q_len=γ，走 `forward_packed` 的 `static_varlen` 路 + `paged_varlen_attn`；
-按 γ 各捕一张图，pinned host buffer 异步 H2D）。图化前验证步是 28 层 eager launch。
+**CUDA Graph**：三条前向都图化了 —— draft 逐 token 猜走 `CudaGraphRunner`（batch=1）；
+target 一次验证 `[pending] + γ 个候选`（q_len=γ+1）走 `VerifyGraphRunner`
+（1 seq × q_len，走 `forward_packed` 的 `static_varlen` 路 + `paged_varlen_attn`；
+按 q_len 各捕一张图，pinned host buffer 异步 H2D）。
 
-**诚实结论（`benchmark.md` §9.4）**：**正确性完美，验证步图化后墙钟 1.75×（0.607→0.347s），
-但仍没超过开图逐 token**。接受率 α=0.60~0.71，`tokens_per_target_forward` 1.23（64 token
-时 1.52），加速比 vs eager 2.0×（64 token 3.45×），但 **vs 开图基线只有 0.61~0.74**：
-draft（0.5B）是 target（1.5B）的 1/3，一轮 3 次 draft 前向 + 1 次 target 验证 + 1 次
-target 纠正 token 前向，总 GPU 时间仍高于 target 图逐 token。要净赚需要 draft 更小
-（0.5B/7B）或把 pending token 拼进下一轮验证。**不吹这个数**。
+**O1 · pending 拼接**：纠正/奖励 token（pending）不再做「target 单 token 前向 + draft 单 token
+前向」，而是拼进下一轮验证输入的第 0 位（`[pending] + γ 个新候选`，q_len=γ+1），它的
+next-token 分布直接复用上一轮 target 的 `pred`（`pred.argmax() == pending`）；draft 仍需
+先吃掉 pending 才能继续猜（这一步挪到本轮开头，数量不变）。每轮 target 前向 **2 → 1 次**。
+
+**诚实结论（`benchmark.md` §9.4）**：**1.5B target 下正确性完美（γ=1..6 与 64 token 全 4/4），
+O1 后 vs 开图基线从 0.61~0.74 提到 0.67~0.91（64 token γ=4：0.906），但仍没超过开图逐 token**。
+3080Ti 分量实测：target 单步图 5.80 ms、verify q_len=5 5.78 ms、draft 单步图 2.80 ms；
+一轮 = 1×5.8 + 4×2.8 ≈ 17 ms 产 2.1 token ≈ 8.0 ms/token，而纯图基线 5.8 ms/token ——
+瓶颈已从 target 转移到 **draft**（batch=1 下 0.5B 也受延迟限制，是 target 的 48%）。
+**换更大 target 的假设验证（3B target + 0.5B draft）**：16 token γ=2/3/4 的 vs 开图 0.854/0.783/0.848、
+α 0.60/0.49/0.40（draft 相对更小但接受率掉得更快）；**64 token γ=4 出现 1 处 tie-flip**：
+该位置 top-2 logits 同为 23.171875（fp16 tie），eager 取 101894、verify q_len=5 图取 101068（23.1875）
+—— 数值并列不是 bug，是 fp16 在 q_len>1 的 varlen 路与 eager 路累积顺序不同的 tie 翻转。
+**不吹这个数**。
 
 ---
 

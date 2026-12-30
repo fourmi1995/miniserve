@@ -281,8 +281,8 @@ miniserve/
 
 > 四个可选项全部代码落地、GPU 实测、文档与结果 JSON 入库。每个都是独立开关，默认关。
 > **一句话结果**：GPTQ 把 ppl 从 +23.7% 压到 **+1.47%**；int8 KV 省一半 KV 显存（代价 16% 延迟）；
-> prefix cache 把共享前缀 TTFT 压到 1/3（2.97×）；投机解码**正确性 4/4 过、验证步图化后
-> 加速比 vs eager 2.0×（64 token 3.45×），但 vs 开图基线 0.61~0.74（未超过纯开图逐 token）**。
+> prefix cache 把共享前缀 TTFT 压到 1/3（2.97×）；投机解码**正确性 4/4 过、pending 拼接后
+> 加速比 vs eager 2.2×（64 token 4.2×）、vs 开图基线 0.67~0.91（64 token 0.906），仍未超过纯开图逐 token**。
 
 ### 9.1 Prefix cache（块共享 + 引用计数）
 
@@ -345,18 +345,20 @@ miniserve/
   仍与 target 逐位一致 / truncate 回滚 / γ=1 退化）。
 - **基准脚本**：`benchmarks/bench_speculative.py --target ... --draft ... --gamma 4`
   输出接受率、加速比、与基线逐 token 一致率到 `benchmarks/results/speculative.json`。
-- **GPU 实测**（target 1.5B + draft 0.5B，4 条 prompt × 16 token，γ=2/3/4 扫描；
-  三条前向均走 CUDA Graph：`CudaGraphRunner`（batch=1）+ `VerifyGraphRunner`（验证步 q_len=γ））：
+- **GPU 实测**（target 1.5B + draft 0.5B，4 条 prompt × 16 token；O1 pending 拼接后
+  三条前向全走 CUDA Graph：`CudaGraphRunner`（batch=1）+ `VerifyGraphRunner`（q_len=γ+1），
+  每轮 target 前向 2 → 1 次）：
 
   | γ | 接受率 α | tokens/target 前向 | 加速比 vs eager | vs 开图基线 | 与基线一致 |
   |---|---|---|---|---|---|
-  | 2 | 0.7091 | 0.947 | 2.06 | 0.606 | 4/4 |
-  | 3 | 0.6515 | 1.104 | 2.01 | 0.632 | 4/4 |
-  | 4 | 0.5974 | 1.233 | 1.99 | 0.615 | 4/4 |
-  | 4（64 token） | 0.6526 | 1.524 | 3.45 | 0.742 | 4/4 |
+  | 2 | 0.7091 | 1.688 | 2.23 | 0.695 | 4/4 |
+  | 3 | 0.6515 | 1.963 | 2.23 | 0.681 | 4/4 |
+  | 4 | 0.5974 | 2.120 | 2.17 | 0.674 | 4/4 |
+  | 4（64 token） | 0.6526 | 2.909 | 4.22 | 0.906 | 4/4 |
 
-- **诚实结论**：贪心正确性完美（4/4 逐位一致）；验证步图化把投机墙钟压到 0.347s
-  （γ=4，16 token；上轮 0.607s，1.75×），vs 开图基线 0.372 → 0.615。但**仍未超过
-  「纯开图逐 token」**（64 token 时 0.742）：draft 0.5B 是 target 1.5B 的 1/3，一轮
-  3 次 draft 前向 + 1 次 target 验证 + 1 次纠正 token 前向，总 GPU 时间仍更高。
-  要净赚需 draft 相对更小或省掉纠正 token 的单 token 前向。
+- **诚实结论**：贪心正确性完美（γ=1..6 与 64 token 全 4/4 逐位一致）；O1 pending 拼接后
+  γ=4 16 token 墙钟 0.347 → 0.310s，vs 开图基线 0.615 → 0.674；64 token 0.681 → 0.578s，
+  vs 开图基线 0.742 → **0.906**。但**仍未超过「纯开图逐 token」**：分量实测 target 单步图
+  5.80ms / verify q_len=5 5.78ms / draft 单步 2.80ms，一轮 1×5.8 + 4×2.8 ≈ 17ms 产 2.1
+  token ≈ 8.0ms/token vs 纯图 5.8ms/token —— 瓶颈已转移到 draft（0.5B 在 batch=1 下也是
+  延迟受限）。要净赚需 draft 更小或 draft 也一次算多个候选。

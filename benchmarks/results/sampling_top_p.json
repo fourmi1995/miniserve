@@ -1,0 +1,18 @@
+{
+  "backend": "miniserve-cb",
+  "model": "/root/models/Qwen2.5-1.5B-Instruct",
+  "batch_size": 8,
+  "max_new_tokens": 32,
+  "num_prompts": 8,
+  "dtype": "float16",
+  "device": "cuda",
+  "ttft_ms_median": 31.053,
+  "tpot_ms_median": 8.328,
+  "e2e_ms_p50": 289.225,
+  "e2e_ms_p99": 289.238,
+  "throughput_tok_s": 860.74,
+  "max_mem_mb": 9943.35,
+  "reserved_mb": 10126.0,
+  "wall_s": 0.297,
+  "kv_pool_mb": 6464.94
+}

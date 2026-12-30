@@ -24,7 +24,7 @@
 | Phase 6 | FastAPI SSE 服务、HTTP 并发曲线、三方对照（MiniServe / HF / vLLM） | 已完成（服务 + 压测 + vLLM 对照） |
 | Phase 7 | varlen prefill attention kernel（一次 kernel 算完整个 packed batch） | 已完成（GPU 验证 + TTFT 13.4×） |
 | Phase 8 | decode CUDA Graph（按 batch size 1..32 各捕获一张图） | 已完成（GPU 验证 + TPOT 5.3×） |
-| Phase 9 | 可选项：GPTQ 校准 / int8 KV / prefix cache / 投机解码 | 已完成（GPU 实测，投机解码正确性过、全图化后 vs eager 2.0× 但未超纯开图逐 token） |
+| Phase 9 | 可选项：GPTQ 校准 / int8 KV / prefix cache / 投机解码 | 已完成（GPU 实测，投机解码正确性过、pending 拼接后 vs eager 2.2× 但未超纯开图逐 token） |
 
 **已验证**（RTX 3080Ti，Qwen2.5-1.5B-Instruct，fp16）：
 
@@ -164,7 +164,7 @@ Triton 可用`，并且把每层的 N 次 `write()` 合并成一次向量化索�
 | **GPTQ 校准**（512 token，409s） | ppl +23.69% | **+1.47%** | 精度损失压到 1/16，速度不变 |
 | **KV int8**（batch=8） | KV 池 224 MB / TPOT 5.22 ms | **114 MB（−49%）/ 6.08 ms** | 显存换 16% 延迟，ppl 不变 |
 | **prefix cache**（512 token 前缀） | TTFT 91.9 ms | **30.9 ms（2.97×）** | 输出逐字节一致 |
-| **投机解码**（1.5B target + 0.5B draft） | — | α 0.60~0.71、vs eager **2.0×**（vs 开图基线 0.61~0.74） | 三条前向全走 CUDA Graph（含验证步 `VerifyGraphRunner`）；输出 4/4 逐位一致，未超过纯开图逐 token（见 §9.4） |
+| **投机解码**（1.5B target + 0.5B draft） | — | α 0.60~0.71、vs eager **2.2×**（64 token 4.2×；vs 开图基线 0.67~0.91） | 全图化 + pending 拼接（每轮 target 前向 2→1 次）；输出 4/4 逐位一致，未超过纯开图逐 token（瓶颈 draft 单步 2.8ms，见 §9.4） |
 
 ### 量化 GEMM kernel（v2）
 
@@ -268,7 +268,7 @@ sector；N 小的层 CTA 数不足。要赢需要 cutlass 级别的 B 经 smem +
 | **GPTQ 校准** | ppl +23.69% → **+1.47%**；贪心 40 → 142/256 | 精度问题解决，速度不变（5.15 ms） |
 | **int8 KV cache** | KV 池 224 → **114 MB（−49%）**；TPOT 5.22 → 6.08 ms | 省一半 KV 显存，代价是 16% 延迟；ppl 不变 |
 | **prefix cache** | TTFT 91.9 → **30.9 ms（2.97×）** | 512 token 共享前缀；输出逐字节一致 |
-| **投机解码** | α 0.60~0.71；vs eager **2.0×**（64 token 3.45×）、vs 开图基线 0.61~0.74 | 输出 4/4 逐位一致；draft / target 单 token / target 验证 γ 个三条前向全走 CUDA Graph；draft 0.5B 相对 target 1.5B 太大，**仍未超过纯开图逐 token**（见 §9.4 诚实归因） |
+| **投机解码** | α 0.60~0.71；vs eager **2.2×**（64 token 4.2×）、vs 开图基线 0.67~0.91（64 token 0.906） | 输出 4/4 逐位一致；三条前向全走 CUDA Graph + pending 拼接（q_len=γ+1）；仍**未超过纯开图逐 token**——分量实测瓶颈已转到 draft 单步 2.8ms（见 §9.4 诚实归因） |
 
 所有脚本都在 `benchmarks/` 下（`bench_prefix_cache.py`、`bench_speculative.py`、
 `bench_quant.py --kv-dtype int8`、`scripts/gptq_calibrate.py`），详见

@@ -50,6 +50,16 @@
   要求 `exact_match_vs_baseline == 4/4` 且 `speedup_vs_graph ≥ 1`；本地 CPU 测试全绿。
 - **涉及文件**：`miniserve/engine/speculative.py`、`miniserve/engine/cuda_graph.py`
   （VerifyGraphRunner 需支持 q_len=γ、γ+1 两种长度）。
+- **结果（O1 已实现，3080Ti，2026-12-30，见 §2.8）**：改进 1（pending 拼接，q_len=γ+1，
+  每轮 target 前向 2→1 次）落地并实测：γ=4 16 token 墙钟 0.3466 → **0.3100s**，
+  vs 开图基线 0.615 → **0.674**（γ=2 0.695、γ=3 0.681）；64 token 0.6807 → **0.5784s**，
+  vs 开图基线 0.742 → **0.906**（γ=3 0.902、γ=2 0.892、γ=1 0.837）；tptf 1.524 → **2.909**；
+  γ=1..6 全 4/4 逐位一致。**未达到 ≥1.0 验收线**：分量实测 target 单步图 5.80 ms、
+  verify q_len=5 5.78 ms、draft 单步图 2.80 ms → 一轮 1×5.8 + 4×2.8 ≈ 17 ms 产 2.1 token
+  ≈ 8.0 ms/token，纯图基线 5.8 ms/token，**瓶颈已从 target 转到 draft**（0.5B 在 batch=1
+  下也受延迟限制，是 target 的 48%）。改进 3（复用 `t_all[accepted]`）已随pending 拼接一并生效。
+  **剩余方向**：改进 2（draft 相对 target 更小：0.5B vs 3B 已在跑、0.5B vs 7B/14B 待测；
+  或 draft 多次前向合并成一次 q_len>1 的验证路）。
 
 ### O2 · 量化 `embed_tokens` / `lm_head`（P1）—— **lm_head 部分已完成（`lm_head_int8`），embed_tokens 未做**
 
@@ -273,7 +283,41 @@
   - 验证图按 `q_len = 1..γ` 各捕一张（尾部 `min(γ, remaining)` 会落在表里）。
 - **归因结论（为什么 v3 仍 <1 vs 图）**：draft 0.5B 是 target 1.5B 的 1/3，一轮 3 次
   draft 前向 + 1 次 target 验证 + 1 次 target 纠正 token 前向，总 GPU 时间仍高于 target
-  自己逐 token 走图。**下一步见 O1**。
+  自己逐 token 走图。**下一步见 O1（已完成，见 §2.8）**。
+
+### 2.8 O1 · pending 拼接（纠正/奖励 token 拼进下一轮验证，q_len=γ+1）
+
+- **问题**：v3 每轮 = γ 次 draft 单 token + 1 次 target verify（q_len=γ）+ 1 次 target
+  pending 单 token（纠正/奖励 token）。单 token 前向读一遍全部权重、和 verify 一样贵（5.8ms），
+  所以 target 侧成本翻倍；vs 开图基线 0.615（γ=4，16 token）/ 0.742（64 token）。
+- **改进**：pending 作为下一轮验证输入的第 0 位（`[pending] + γ 个新候选`，q_len=γ+1，
+  `verify_runners` 扩到 1..γ+1），其 next-token 分布复用上一轮 target 的 `pred`
+  （`pred.argmax() == pending`）；draft 仍需先吃掉 pending（挪到本轮开头，数量不变）；
+  比对时 `pred` 初值跳过 pending 直接取 `t_out[0]`，第 i 个候选的分布是 `t_out[idx+i]`。
+  每轮 target 前向 **2 → 1 次**（16 token γ=4：`target_forwards` 43 → 25）。
+- **结果（3080Ti，4 prompt，逐位一致全 4/4）**：
+
+  | γ | 16 token 投机 (s) | vs 开图 | 64 token 投机 (s) | vs 开图 | tptf (64 tok) |
+  |---|---|---|---|---|---|
+  | 1 | — | — | 0.6102 | 0.837 | 1.593 |
+  | 2 | 0.3058 | 0.695 | 0.5706 | 0.892 | 2.151 |
+  | 3 | 0.3060 | 0.681 | 0.5625 | 0.902 | 2.545 |
+  | 4 | 0.3100 | **0.674** | 0.5784 | **0.906** | 2.909 |
+
+  16 token γ=4：spec 0.3466 → 0.3100s，vs 开图 0.615 → 0.674；64 token γ=4：0.6807 → 0.5784s，
+  vs 开图 0.742 → 0.906。γ=5/6 16 token 的 vs 开图 0.661 / 0.714（α 0.52 / 0.51）。
+  本地 `pytest tests/ -q` → 66 passed / 14 skipped（新增 2 用例：`num_target_forwards == num_iterations + 1`、
+  16 token 全接受 `num_iterations == 4`；扰动 draft 24 token 逐位一致）。
+- **为什么还是 <1（分量实测，`/root/o1_prof.py`）**：target 单步图 **5.80 ms**、
+  verify q_len=5 **5.78 ms**、draft 单步图 **2.80 ms**。一轮 = 1×5.8 + 4×2.8 ≈ **17 ms**
+  产 2.1 token ≈ 8.0 ms/token，纯图基线 5.67~5.80 ms/token。**瓶颈从 target 转到 draft**
+  （0.5B 是 1.5B 的 1/3，但 batch=1 图下 draft 是 target 的 48%——24 层也受 launch/延迟限制）。
+- **踩坑**：`generate()` 的 `base/pending/tl` 不变量容易写错（pending 位置 = `confirmed`，
+  `confirmed = base + idx + accepted`，`proposals[i]` 在 `base + idx + i`）；`tl = pred`
+  必须是「预测 pending 位置」的那个分布（纠正位 `t_out[idx+accepted-1]` 或全接受时的
+  `t_out[idx+γ-1]`）；draft 补算用 `proposals[pos - first_pos]`（first_pos = base + idx）。
+- **未做**：draft 更小（0.5B vs 3B 在跑、0.5B vs 7B/14B-GPTQ 需 fp16 放不下 12GB 的 7B 方案）；
+  draft 也一次算多候选（draft 走 q_len>1 验证路）。
 
 ### 2.7 O2 / O4 / O5（lm_head int8 + CUDA Graph 分桶 + 批量采样）
 
@@ -329,7 +373,13 @@
   `batch_sample`；`engine.step()` 一次 `index_select` + 一次采样 + 一次 `.tolist()`。
 - **结果**：GPU 上 5 组参数（greedy / T=0.7 / T=1.0+top_k=20 / T=0.8+top_p=0.9 /
   T=0.5+top_k=10+top_p=0.8）与逐条参考概率 **max diff = 0.0**；本地 pytest 50 passed。
-- **未做**：`bench_engine.py --temperature` 档的端到端 TPOT 数据。
+- **结果（3080Ti，miniserve-cb batch=8，1.5B fp16，32 token，8 prompt）**：
+  greedy TPOT **7.272 ms** / 967.3 tok/s；`--temperature 0.8 --top-p 0.99` TPOT **8.328 ms** /
+  860.7 tok/s（**1.15× greedy**，验收门槛 ≤1.5× 达成）。
+  首测采样档 10.42 ms（1.43×）—— 微基准定位：`batch_sample` 整批 3.12 ms/step，其中逐行
+  `torch.sort`（8 行 × 152k vocab）是主因；改成**整批一次 sort + 向量化 top-k/top-p mask**
+  后 1.07 ms/step → TPOT 8.33 ms。
+  （`bench_engine.py` 新增 `--temperature/--top-k/--top-p`；结果落盘 `benchmarks/results/sampling_greedy.json` / `sampling_top_p.json`。）
 
 ---
 
@@ -337,10 +387,10 @@
 
 | 顺序 | 项 | 状态 | 预期收益 | 验收门槛 |
 |---|---|---|---|---|
-| 1 | O1 投机消掉纠正 token 单步 / draft 更小 | **未做** | vs 开图基线 ≥ 1.0 | `exact_match 4/4` + `speedup_vs_graph ≥ 1` |
+| 1 | O1 投机消掉纠正 token 单步 / draft 更小 | **pending 拼接完成**（§2.8），未达 ≥1.0；draft 更小待测（3B 在跑） | vs 开图基线 ≥ 1.0 | `exact_match 4/4` + `speedup_vs_graph ≥ 1` |
 | 2 | O2 量化 embed / lm_head | **lm_head 完成**（§2.7），embed 未做 | 权重再 −0.23 GB（已达成） | ppl 退化 ≤ 1%，TPOT 不回退 |
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **分桶/上限完成**，混合 step 未做 | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
-| 4 | O5 采样批量化 | **完成**（缺 bench 的 temperature 档数据） | 非 greedy TPOT 接近 greedy | temperature 档 TPOT ≤ 1.5× greedy |
+| 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | 未做 | 数字更可信 | 结果落盘 + 文档同步 |
 | 6 | O6~O9 | 未做（O7 已完成大部分：/v1/completions、stop、/metrics、背压 429） | 按需 | — |
 
