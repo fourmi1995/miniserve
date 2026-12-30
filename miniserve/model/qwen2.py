@@ -414,8 +414,8 @@ class Qwen2ForCausalLM:
             write_slot = static_decode["write_slot"]
             static_max_blocks = static_decode["max_blocks"]
         elif static_varlen is not None:
-            # 静态 varlen 路径（投机解码的「一次验证 γ 个 token」CUDA Graph）：
-            # 块表 / 长度 / 写入位置 / positions / cu_seqlens 全是 runner 预建好的张量。
+            # 静态 varlen 路径（投机解码验证步 / O4 混合 step 的 CUDA Graph）：
+            # 块表 / 长度 / 写入位置 / positions / cu_seqlens / sidx 全是 runner 预建好的张量。
             pool = caches[0].pool
             block_size = pool.block_size
             bt = static_varlen["block_tables"]
@@ -424,6 +424,7 @@ class Qwen2ForCausalLM:
             write_slot_t = static_varlen["write_slot"]
             pos_t = static_varlen["pos_t"]
             cu_t = static_varlen["cu_seqlens"]
+            sidx_t = static_varlen.get("sidx")
         elif use_flash or use_varlen:
             # 循环外一次性把块申请好、把块表/长度搬上 GPU —— 否则 28 层每层都要
             # torch.tensor(list) 触发 host->device 同步，把 kernel 收益全吃掉。
@@ -508,6 +509,7 @@ class Qwen2ForCausalLM:
                     sm_scale=1.0 / math.sqrt(hd),
                     k_scales=pool.k_scales[layer_idx] if pool.is_int8 else None,
                     v_scales=pool.v_scales[layer_idx] if pool.is_int8 else None,
+                    sidx=sidx_t,
                 )                                             # [T, n_head, hd]
                 attn_out = out.reshape(T, n_head * hd)
             else:
@@ -538,7 +540,12 @@ class Qwen2ForCausalLM:
             mlp_out = self._linear(ops.silu_mul(gate, up), name=layer + "mlp.down_proj")
             hidden = residual + mlp_out
 
-        if static_decode is not None or static_varlen is not None:
+        if static_varlen is not None and "last_indices" in static_varlen:
+            # 混合 step 静态路径：varlen 路返回全部 T 个位置，但只需要每条 seq 最后
+            # 一个位置的 logits → 用 runner 预建好的静态索引张量 index_select
+            # （预建索引放 buffer 里，捕获期不新建 device 张量）。
+            last_hidden = hidden.index_select(0, static_varlen["last_indices"])
+        elif static_decode is not None or static_varlen is not None:
             # 静态路径：隐藏态本身就是每个位置的结果，不需要 gather（decode 时
             # T == N，varlen 时验证步本来就要全部 T 个位置的 logits）。seq_len 推进
             # 由 runner 在 replay 前/后做（replay 不重跑 Python），且捕获期不能新建

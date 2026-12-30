@@ -592,6 +592,7 @@ def paged_varlen_attn(
     k_scales: Optional[torch.Tensor] = None,   # int8 KV 时 [num_blocks, block_size, n_kv_head]
     v_scales: Optional[torch.Tensor] = None,
     use_triton: Optional[bool] = None,
+    sidx: Optional[torch.Tensor] = None,       # [T] int32，调用方预建的 seq 归属索引（CUDA Graph 用）
 ) -> torch.Tensor:
     """变长批的 causal 分页 attention，返回 [T, n_head, head_dim]。
 
@@ -614,9 +615,12 @@ def paged_varlen_attn(
 
     if q.is_cuda and _use(use_triton) and _is_pow2(block_size) and _is_pow2(head_dim):
         # 每个 token 属于第几条 sequence（全向量化，避免 T 次 Python 循环）
-        if n_seq == 1:
-            # 单条 seq（投机解码验证步的静态图路径）全是 0；不能走 repeat_interleave
-            # —— 它要把 repeats 求和求输出长度，会触发一次 host 同步，CUDA Graph 捕获不住。
+        if sidx is not None:
+            # 调用方预建（混合 step 静态图：不能 repeat_interleave —— 它要把
+            # repeats 求和求输出长度，会触发 host 同步，CUDA Graph 捕获不住）
+            sidx = sidx.to(torch.int32).contiguous()
+        elif n_seq == 1:
+            # 单条 seq（投机解码验证步的静态图路径）全是 0
             sidx = torch.zeros(n_tok, dtype=torch.int32, device=q.device)
         else:
             seq_indices = torch.repeat_interleave(

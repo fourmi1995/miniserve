@@ -161,3 +161,11 @@ class EngineConfig:
     # 决定 split-KV 的 split 数：max_blocks=256 时 num_splits=8、blocks_per_split=32。
     # 0 表示按 scheduler.max_model_len 自动算。
     cuda_graph_max_blocks: int = 0
+    # O4 混合 step 图化：含 prefill 的 step（N 条 seq、总 token 数是固定集合）
+    # 也走 CUDA Graph（static_varlen 路，每个 seq 的 q_len 在捕获时固定）。
+    # 1 表示开启（默认）；置 0 关闭（只图化纯 decode step，旧行为）。
+    cuda_graph_mixed: int = 1
+    # 混合 step 图的 shape 集合：每行的 N 与总 token 数 T 必须在集合里才会走图，
+    # 其余组合退回 eager（不浪费显存捕获用不到的图）。
+    # 空 = 自动生成（见 cuda_graph.mixed_shapes()）。
+    cuda_graph_mixed_shapes: tuple = ()

@@ -70,7 +70,9 @@ class LLMEngine:
                 max_blocks = min(max_blocks, max(1, self.num_blocks))
                 try:
                     self.graph_runner = CudaGraphRunner(
-                        model, self.kv_pool, max_batch=max_batch, max_blocks=max_blocks
+                        model, self.kv_pool, max_batch=max_batch, max_blocks=max_blocks,
+                        enable_mixed=bool(getattr(config, "cuda_graph_mixed", 1)),
+                        mixed_chunk=config.scheduler.prefill_chunk_size,
                     )
                 except Exception as exc:  # noqa: BLE001
                     # 捕获失败（例如显存不够）不能让引擎起不来：直接退回 eager
@@ -177,9 +179,27 @@ class LLMEngine:
             and n_tokens == n_seqs                          # 每条 seq 正好 1 token
             and self.graph_runner.can_run(n_seqs)           # 该 batch size 已捕获
         )
+        # O4：含 prefill 的混合 step → mixed 图（按总 token 数 T 选桶）
+        use_mixed = (
+            not use_graph
+            and self.graph_runner is not None
+            and n_tokens > n_seqs                          # 至少一条 seq 多于 1 token
+            and n_seqs <= self.graph_runner.max_batch
+            # 输出张量 self.logits 是 [max_batch, vocab]：to_sample 少于 n_seqs
+            # （部分 prefill 还没完）时 index_select 可能取到 ≥ max_batch 的行 →
+            # 这种情况退回 eager（只要求所有行都要采样时走 mixed 图）
+            and all(not seq.is_prefill or seq.num_computed_tokens + n == len(seq.prompt_ids)
+                    for seq, n in zip(step.seqs, step.num_new_tokens))
+            and self.graph_runner.can_run_mixed(n_seqs, cu_seqlens, last_indices)
+        )
         if use_graph:
             # graph 的静态 buffer 按 input_ids/positions/caches 的顺序（= step.seqs 顺序）填
             logits = self.graph_runner.replay(input_ids, positions, caches)
+            ids_numel = n_tokens
+        elif use_mixed:
+            logits = self.graph_runner.replay_mixed(
+                input_ids, positions, cu_seqlens, caches, last_indices
+            )
             ids_numel = n_tokens
         else:
             ids = torch.tensor(input_ids, dtype=torch.long, device=self.device)
