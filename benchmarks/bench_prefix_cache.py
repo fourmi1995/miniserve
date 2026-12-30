@@ -58,8 +58,20 @@ def build_shared_prefix_prompts(tokenizer, n_prompts: int, prefix_tokens: int,
     return prefix, prompts
 
 
+def _hit_tokens(engine) -> int:
+    """累计前缀命中 token 数（引擎 counters 里有就读，没有就 0）。"""
+    for name in ("prefix_hit_tokens", "num_prefix_hit_tokens", "prefix_cache_hits"):
+        v = getattr(engine, name, None)
+        if v is not None:
+            return int(v)
+    stats = getattr(engine, "prefix_stats", None)
+    if isinstance(stats, dict):
+        return int(stats.get("hit_tokens", 0))
+    return 0
+
+
 def run_once(model_path, dtype, device, prompts, block_size, prefix_cache,
-             max_new_tokens, warmup, repeats):
+             max_new_tokens, warmup, repeats, concurrent: bool = False):
     from miniserve.config import EngineConfig, ModelConfig, SchedulerConfig
     from miniserve.model.loader import load_weights
     from miniserve.engine import LLMEngine
@@ -85,19 +97,33 @@ def run_once(model_path, dtype, device, prompts, block_size, prefix_cache,
 
     ttfts, outs = [], []
     peak_blocks_before = engine.kv_pool.allocator.peak_allocated
+    t0 = time.perf_counter()
     for rep in range(repeats):
-        for p in prompts:
-            seq = engine.add_request(p, max_new_tokens)
+        if concurrent:
+            # 并发：一批请求同时进引擎（共享前缀的块只需分配/计算一次）
+            seqs = [engine.add_request(p, max_new_tokens) for p in prompts]
             engine.run()
-            ttfts.append(seq.ttft_ms)
-            outs.append(list(seq.output_ids))
+            ttfts.extend(s.ttft_ms for s in seqs)
+            outs.extend(list(s.output_ids) for s in seqs)
+        else:
+            for p in prompts:
+                seq = engine.add_request(p, max_new_tokens)
+                engine.run()
+                ttfts.append(seq.ttft_ms)
+                outs.append(list(seq.output_ids))
     total_out = sum(len(o) for o in outs)
+    wall_s = time.perf_counter() - t0
+    e2e_ms = wall_s * 1000.0 / max(len(prompts) * repeats, 1)
     return {
         "ttft_ms_median": round(statistics.median(ttfts), 2),
         "ttft_ms_min": round(min(ttfts), 2),
+        "e2e_ms_per_request": round(e2e_ms, 2),
+        "wall_s": round(wall_s, 3),
         "blocks_peak": engine.kv_pool.allocator.peak_allocated,
         "blocks_peak_after_warmup": peak_blocks_before,
         "prefix_entries": len(engine.kv_pool._prefix_index),
+        "prefix_hit_tokens": _hit_tokens(engine),
+        "throughput_tok_s": round(total_out / max(wall_s, 1e-9), 1),
         "outputs": outs[:4],
     }
 
@@ -115,6 +141,8 @@ def main() -> None:
     ap.add_argument("--repeats", type=int, default=2)
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--out", default=str(WORKLOAD_DIR / "results" / "prefix_cache.json"))
+    ap.add_argument("--concurrent", action="store_true",
+                    help="O6：并发模式（一批请求同时进引擎，共享前缀块只分配/计算一次）")
     args = ap.parse_args()
 
     from transformers import AutoTokenizer
@@ -127,10 +155,12 @@ def main() -> None:
            "prefix_tokens": len(prefix),
            "suffix_tokens": len(prompts[0]) - len(prefix),
            "block_size": args.block_size,
-           "max_new_tokens": args.max_new_tokens}
+           "max_new_tokens": args.max_new_tokens,
+           "concurrent": args.concurrent}
     for tag, enable in (("off", False), ("on", True)):
         r = run_once(args.model, args.dtype, args.device, prompts, args.block_size,
-                     enable, args.max_new_tokens, args.warmup, args.repeats)
+                     enable, args.max_new_tokens, args.warmup, args.repeats,
+                     concurrent=args.concurrent)
         res[tag] = r
         print(f"[{tag}] median TTFT {r['ttft_ms_median']}ms blocks_peak {r['blocks_peak']} "
               f"prefix_entries {r['prefix_entries']}", flush=True)
