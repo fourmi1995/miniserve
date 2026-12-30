@@ -136,6 +136,8 @@ def main() -> None:
     ap.add_argument("--damp", type=float, default=0.01)
     ap.add_argument("--calib-size", type=int, default=512, help="最多用多少个校准 token")
     ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    ap.add_argument("--lm-head-int8", action="store_true",
+                    help="lm_head 走 int8 per-row（与 quantize_w4a16.py 同口径）")
     args = ap.parse_args()
 
     from safetensors.torch import save_file
@@ -177,6 +179,13 @@ def main() -> None:
 
     for name, t in weights.items():
         is_linear = name.startswith("layers.") and any(name.endswith(s) for s in QUANT_SUFFIXES)
+        if args.lm_head_int8 and name == "lm_head":
+            wf = t.detach().float()
+            s = (wf.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+            w8 = torch.clamp(torch.round(wf / s.unsqueeze(1)), -127, 127).to(torch.int8)
+            quant_tensors["w4a16.lm_head_int8.w8"] = w8.cpu()
+            quant_tensors["w4a16.lm_head_int8.scales"] = s.to(torch.float16).cpu()
+            continue
         if is_linear and t.ndim == 2 and t.shape[1] % args.group_size == 0 and name in hessians:
             # Hessian 常驻 CPU 省显存，量化这一层时再搬到权重所在设备
             qw, sc = gptq_quantize(
@@ -217,6 +226,7 @@ def main() -> None:
         "bits": 4,
         "symmetric": True,
         "format": "int4 packed into int32, 8 per int32 along K",
+        "lm_head_int8": bool(args.lm_head_int8),
     }
     (out_dir / "w4a16_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 

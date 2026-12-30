@@ -165,17 +165,23 @@ class Qwen2ForCausalLM:
 
         quantized: {layer 前缀名: (qweight int32, scales fp16)}，例如
             {"layers.0.self_attn.qkv": (qw, sc), ...}
-        存在 quantized 的层走 `w4a16_linear`，其余（embed/norm/lm_head）仍用 fp16。
+        存在 quantized 的层走 `w4a16_linear`，其余（embed/norm）仍用 fp16。
+        `lm_head` 可选 int8 per-row 量化：键为 `lm_head_int8`，值为
+        `(w8 int8 [vocab, hidden], scale fp16 [vocab])`，存在时走 `w8a16_linear`。
         """
         self.config = config
         self.device = device or torch.device("cpu")
         self.weights = {k: v.to(self.device) for k, v in weights.items()}
         self.quantized: Optional[dict] = None
         self.quant_group_size = quant_group_size
+        self.lm_head_int8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         if quantized is not None:
             self.quantized = {
                 k: (qw.to(self.device), sc.to(self.device)) for k, (qw, sc) in quantized.items()
             }
+            lm8 = self.quantized.pop("lm_head_int8", None)
+            if lm8 is not None:
+                self.lm_head_int8 = lm8
         self.dtype = self.weights["embed_tokens"].dtype
         self.rotary = RotaryEmbedding(config, self.device)
 
@@ -184,11 +190,17 @@ class Qwen2ForCausalLM:
         """按层名取权重并做线性变换。
 
         若该层在 `self.quantized` 里 → 走 W4A16 GEMM（反量化融进 kernel）；
+        `lm_head` 若走 int8 per-row → `w8a16_linear`；
         否则从 `self.weights` 里取 fp16 权重走普通 F.linear。
         量化层**不保留 fp16 权重**，所以权重必须在 name 确定之后才取。
         """
         if name is None:
             raise ValueError("_linear 需要 name（用于查量化层与 fp16 权重）")
+        if name == "lm_head" and self.lm_head_int8 is not None:
+            from ..quant import w8a16_linear
+
+            w8, sc = self.lm_head_int8
+            return w8a16_linear(x, w8, sc, bias=bias)
         if self.quantized is not None and name in self.quantized:
             from ..quant import w4a16_linear
 

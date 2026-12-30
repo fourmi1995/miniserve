@@ -62,9 +62,12 @@ class LLMEngine:
 
             if ops.triton_enabled():
                 max_batch = config.cuda_graph_max_batch or config.scheduler.max_num_sequences
+                # 静态块表宽度：显式配置优先；否则按 max_model_len/block_size 算，
+                # 但不超过池里实际的块数（max_blocks 只是图里的索引上限，不是池分配）。
                 max_blocks = config.cuda_graph_max_blocks or max(
                     1, config.scheduler.max_model_len // config.cache.block_size
                 )
+                max_blocks = min(max_blocks, max(1, self.num_blocks))
                 try:
                     self.graph_runner = CudaGraphRunner(
                         model, self.kv_pool, max_batch=max_batch, max_blocks=max_blocks
@@ -186,9 +189,9 @@ class LLMEngine:
 
         # 3) 采样 + 状态推进。
         #    先统一推进 num_computed_tokens 并挑出「本 step 要采样」的 seq；
-        #    全是 greedy 时一次 argmax + 一次 .tolist() 拿回所有 token —— 原来每条
-        #    seq 一次 apply_sampling().item() 是 N 次 GPU→CPU 同步，CUDA Graph 省下来
-        #    的 CPU 时间会被这里再吃掉（32 并发就是 32 次同步）。
+        #    采样一次算完（argmax 或整批 multinomial），最后一次 .tolist() 取回所有
+        #    token —— 原来每条 seq 一次 apply_sampling().item() 是 N 次 GPU→CPU 同步，
+        #    CUDA Graph 省下来的 CPU 时间会被这里再吃掉（32 并发就是 32 次同步）。
         now = time.perf_counter()
         r = StepResult(num_seqs=n_seqs, num_tokens=ids_numel, num_preempted=len(step.preempted))
         to_sample: List[int] = []
@@ -204,17 +207,17 @@ class LLMEngine:
             to_sample.append(i)
         toks: List[int] = []
         if to_sample:
+            # 只挑出行（全 batch 采样时零拷贝），一次采样 + 一次同步取回
+            rows = logits.index_select(
+                0, torch.tensor(to_sample, dtype=torch.long, device=logits.device)
+            ) if len(to_sample) != n_seqs else logits
             if all(step.seqs[i].sampling.temperature <= 0 for i in to_sample):
-                # 全 greedy：一次 argmax，一次同步取回所有 token
-                rows = logits.index_select(
-                    0, torch.tensor(to_sample, dtype=torch.long, device=logits.device)
-                ) if len(to_sample) != n_seqs else logits
-                toks = rows.argmax(dim=-1).tolist()
+                toks = rows.argmax(dim=-1).tolist()      # 全 greedy
             else:
-                toks = [
-                    int(apply_sampling(logits[i:i + 1], step.seqs[i].sampling).reshape(-1)[0].item())
-                    for i in to_sample
-                ]
+                # 含非 greedy（greedy 与非 greedy 混合也可以整批采，见 batch_sampling_probs）
+                from ..sampling import batch_sample
+
+                toks = batch_sample(rows, [step.seqs[i].sampling for i in to_sample]).tolist()
         for i, tok in zip(to_sample, toks):
             seq = step.seqs[i]
             seq.append_output(tok, now)

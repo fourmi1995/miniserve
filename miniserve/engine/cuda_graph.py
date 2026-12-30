@@ -93,7 +93,11 @@ class _BatchGraph:
 
 
 class CudaGraphRunner:
-    """为 batch size 1..max_batch 各捕获一张 decode graph，replay 时填静态 buffer。"""
+    """按 batch 分桶捕获 decode graph（桶 = 1, 3, 7, 15, …, max_batch），replay 时填静态 buffer。
+
+    `replay` 接收任意 1..max_batch 个 sequence：按最小够用的桶选图，多出来的行
+    用第 0 条 seq 的占位（这些行的 logits 被丢弃，不该被读到）。
+    """
 
     def __init__(
         self,
@@ -115,7 +119,7 @@ class CudaGraphRunner:
         self.graphs: Dict[int, _BatchGraph] = {}
         self.num_failures = 0
         # 所有图共享的静态输出（模型 dtype）。每张图在末尾把自己的 [N, vocab] 结果
-        # copy 进前 N 行；32 张图只占一份 [max_batch, vocab] 的显存（fp16 ~10MB）。
+        # copy 进前 N 行；分桶后只占一份 [max_batch, vocab] 的显存（fp16 ~10MB）。
         self.logits = torch.zeros(
             (self.max_batch, model.config.vocab_size), dtype=model.dtype, device=self.device
         )
@@ -128,15 +132,37 @@ class CudaGraphRunner:
     # 捕获
     # ------------------------------------------------------------------
     def _capture(self) -> None:
-        for n in range(1, self.max_batch + 1):
+        # 按 2^k−1 分桶捕获（1, 3, 7, 15, …, max_batch）：n 的图同时承接
+        # (n 的前一桶, n] 的 batch（pad 到 n，多余行的 cache 复用第 0 条 seq 的占位 ——
+        # 写进去也无害，replay 返回时只取前 n_real 行）。比 1..max_batch 线性捕获少
+        # 一半以上张数，启动时间与静态 buffer 显存都随之下降。
+        for n in self.buckets:
             g = _BatchGraph(n, self.max_blocks, self.device)
             try:
                 self._capture_one(n, g)
                 self.graphs[n] = g
             except Exception as exc:  # noqa: BLE001
-                # 捕获失败不能把整个引擎拖死：这个 batch size 退回 eager 路径
+                # 捕获失败不能把整个引擎拖死：这个桶的 batch 退回 eager 路径
                 self.num_failures += 1
-                print(f"[cuda_graph] batch={n} 捕获失败，退回 eager: {exc!r}")
+                print(f"[cuda_graph] bucket={n} 捕获失败，退回 eager: {exc!r}")
+
+    @property
+    def buckets(self) -> List[int]:
+        """分桶：1, 3, 7, 15, … 直到 >= max_batch（最后一个桶截到 max_batch）。"""
+        out = []
+        n = 1
+        while n < self.max_batch:
+            out.append(n)
+            n = n * 2 + 1
+        out.append(self.max_batch)
+        return sorted(set(out))
+
+    def _pick_bucket(self, n: int) -> Optional[int]:
+        """选最小可用的桶 >= n；桶没捕获成功（捕获失败）返回 None。"""
+        for b in sorted(self.graphs):
+            if b >= n:
+                return b
+        return None
 
     def _capture_one(self, n: int, g: _BatchGraph) -> None:
         """标准捕获配方：side stream 预热 → 同步 → 捕获。"""
@@ -175,7 +201,7 @@ class CudaGraphRunner:
     # replay
     # ------------------------------------------------------------------
     def can_run(self, n: int) -> bool:
-        return n in self.graphs
+        return self._pick_bucket(n) is not None
 
     def replay(
         self,
@@ -186,13 +212,17 @@ class CudaGraphRunner:
         """decode 步（每条 seq 1 个 token）的 replay。
 
         填静态 buffer → replay → 推进 caches.seq_len → 返回静态 logits 的前 N 行。
+        N 可以是 1..max_batch 任意值：按最小够用的桶选图，多出来的行（桶大小 - N）
+        用第 0 条 seq 的 cache 占位（静态写入会重复写同一槽位，无害；其 logits 行
+        不会被消费）。
         """
         n = len(caches)
-        g = self.graphs.get(n)
-        if g is None:
-            raise KeyError(f"没有 batch={n} 的 CUDA Graph（可捕获的: {sorted(self.graphs)}）")
+        bucket = self._pick_bucket(n)
+        if bucket is None:
+            raise KeyError(f"没有能承接 batch={n} 的 CUDA Graph（已捕获的桶: {sorted(self.graphs)}）")
         if len(input_ids) != n or len(positions) != n:
             raise ValueError(f"input_ids/positions 长度应为 {n}")
+        g = self.graphs[bucket]
 
         # 1) host 侧状态：按需申请块、算 write_block / write_slot / 新的 seq_len
         bs = self.block_size
@@ -217,6 +247,14 @@ class CudaGraphRunner:
             wslots.append(pre % bs)
             seq_ends.append(end)
 
+        # 1b) 补齐到桶大小：多出来的行复用第 0 条 seq 的 cache（同地址写入，覆盖无害）
+        pads = bucket - n
+        if pads > 0:
+            bt_rows.extend([bt_rows[0]] * pads)
+            seq_ends.extend([seq_ends[0]] * pads)
+            wblocks.extend([wblocks[0]] * pads)
+            wslots.extend([wslots[0]] * pads)
+
         # 2) 写 pinned host buffer（纯 host memcpy，不碰 GPU）
         g.input_ids_h.copy_(torch.tensor(input_ids, dtype=torch.long))
         g.positions_h.copy_(torch.tensor(positions, dtype=torch.long))
@@ -224,6 +262,10 @@ class CudaGraphRunner:
         g.seq_lens_h.copy_(torch.tensor(seq_ends, dtype=torch.int32))
         g.write_block_h.copy_(torch.tensor(wblocks, dtype=torch.long))
         g.write_slot_h.copy_(torch.tensor(wslots, dtype=torch.long))
+        if pads > 0:
+            # 占位行的 input_ids/positions 取第 0 条 seq 的值（任意合法 token 都行）
+            g.input_ids_h[n:] = g.input_ids_h[0]
+            g.positions_h[n:] = g.positions_h[0]
 
         # 3) 异步 H2D（同 stream，排在 replay 之前）+ 整张图一次 launch
         g.copy_inputs_async()

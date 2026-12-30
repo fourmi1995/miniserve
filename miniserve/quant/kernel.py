@@ -155,6 +155,96 @@ if TRITON_AVAILABLE:
             acc.to(OUT.dtype.element_ty), mask=out_mask,
         )
 
+    @triton.jit
+    def _w8a16_gemm_kernel(
+        X, W8, SCALES, BIAS, OUT,
+        M, N, K,
+        stride_xm, stride_xk,
+        stride_wn, stride_wk,
+        stride_sn,
+        stride_om, stride_on,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """int8 per-row 量化 GEMM：y = x @ (W8 * s_col)^T（s 按输出行 = 列方向）。
+
+        `lm_head` 用：weight [vocab, hidden] int8（per-row scale），decode 时 M=1 是 GEMV。
+        与 w4a16 不同，这里不按 group 切 scale —— per-row 的 int8（7 bit 幅度）
+        对 lm_head 的 ppl 影响足够小（见 docs/roadmap.md O2 的口径），且 K 维一次读完。
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        rk = tl.arange(0, BLOCK_K)
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            x = tl.load(
+                X + rm[:, None] * stride_xm + (k0 + rk)[None, :] * stride_xk,
+                mask=rm[:, None] < M, other=0.0,
+            ).to(tl.float32)
+            w = tl.load(
+                W8 + rn[:, None] * stride_wn + (k0 + rk)[None, :] * stride_wk,
+                mask=rn[:, None] < N, other=0,
+            ).to(tl.float32)
+            acc += tl.dot(x.to(tl.float16), tl.trans(w.to(tl.float16)), out_dtype=tl.float32)
+        s = tl.load(SCALES + rn, mask=rn < N, other=0.0).to(tl.float32)
+        acc *= s[None, :]
+        if HAS_BIAS:
+            b = tl.load(BIAS + rn, mask=rn < N, other=0.0).to(tl.float32)
+            acc += b[None, :]
+        out_mask = (rm[:, None] < M) & (rn[None, :] < N)
+        tl.store(
+            OUT + rm[:, None] * stride_om + rn[None, :] * stride_on,
+            acc.to(OUT.dtype.element_ty), mask=out_mask,
+        )
+
+
+def w8a16_linear(
+    x: torch.Tensor,
+    w8: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    use_triton: bool | None = None,
+) -> torch.Tensor:
+    """y = x @ (w8 * scale)^T。x: [*, K]；w8: [N, K] int8 per-row scale。"""
+    orig_shape = x.shape
+    k = orig_shape[-1]
+    x2 = x.reshape(-1, k).contiguous()
+    m = x2.shape[0]
+    n = w8.shape[0]
+
+    use = TRITON_AVAILABLE and x.is_cuda and (_TRITON_ON if use_triton is None else use_triton)
+    if use and k % 32 == 0:
+        BM = 16 if m <= 16 else 32
+        BN, BK = 32, 32
+        out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+        has_bias = bias is not None
+        bias_arg = bias if has_bias else scales
+        grid = (triton.cdiv(m, BM), triton.cdiv(n, BN))
+        _w8a16_gemm_kernel[grid](
+            x2, w8, scales, bias_arg, out,
+            m, n, k,
+            x2.stride(0), x2.stride(1),
+            w8.stride(0), w8.stride(1),
+            scales.stride(0),
+            out.stride(0), out.stride(1),
+            HAS_BIAS=has_bias,
+            BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK,
+            num_warps=4, num_stages=2,
+        )
+        return out.reshape(*orig_shape[:-1], n)
+
+    w = w8.to(x.dtype) * scales.to(x.dtype).unsqueeze(1)
+    y = F.linear(x2, w)
+    if bias is not None:
+        y = y + bias
+    return y.reshape(*orig_shape[:-1], n)
+
 
 def _pick_tile(m: int, k: int, group_size: int) -> Optional[Tuple[int, int, int, int, int]]:
     """选 (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)。

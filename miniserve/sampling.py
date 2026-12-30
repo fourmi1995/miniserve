@@ -51,3 +51,65 @@ def apply_sampling(logits: torch.Tensor, params: SamplingParams, generator: torc
     probs = torch.softmax(logits, dim=-1)
     out = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
     return out if not squeeze else out[0]
+
+
+def batch_sampling_probs(logits: torch.Tensor, sampling_params) -> torch.Tensor:
+    """批量采样（非 greedy）：logits [N, vocab] → 每条 seq 的采样概率 [N, vocab]。
+
+    与逐条 `apply_sampling` 逐行等价（相同的 temperature → top-k → top-p →
+    multinomial 顺序），一次算完 N 条 seq，不再逐条 .item() 同步 GPU→CPU。
+    任意一条 sampling.temperature <= 0 表示该条 greedy：概率集中在其 argmax 的
+    one-hot 上（multinomial 必选它），因此「greedy 与非 greedy 混合」也能一次采完。
+    """
+    n = logits.shape[0]
+    if n != len(sampling_params):
+        raise ValueError("logits 行数与 sampling_params 长度不一致")
+    if n == 0:
+        return logits
+
+    temps = torch.tensor(
+        [p.temperature if p.temperature > 0 else 1.0 for p in sampling_params],
+        dtype=torch.float32, device=logits.device,
+    ).unsqueeze(-1)
+    rows = logits.float() / temps
+
+    # top-k / top-p：逐条 mask（top_p 需要排序，本身不好整批向量化；但没有同步）
+    for i, p in enumerate(sampling_params):
+        if p.temperature <= 0:
+            continue
+        row = rows[i]
+        if p.top_k and p.top_k > 0:
+            k = min(p.top_k, row.shape[-1])
+            kth = torch.topk(row, k, dim=-1).values[-1]
+            row = row.masked_fill(row < kth, float("-inf"))
+        if p.top_p < 1.0:
+            sorted_logits, sorted_idx = torch.sort(row, descending=True, dim=-1)
+            probs = torch.softmax(sorted_logits, dim=-1)
+            cumulative = torch.cumsum(probs, dim=-1)
+            # 与 apply_sampling 一致：累计概率首次达到 top_p 的位置之后全 mask
+            remove = cumulative - probs > p.top_p
+            row = torch.full_like(row, float("-inf"))
+            row[sorted_idx[~remove]] = sorted_logits[~remove]
+        rows[i] = row
+
+    probs = torch.softmax(rows, dim=-1)
+
+    # greedy 行：压成 argmax 的 one-hot（multinomial 必选它；非 greedy 行不动）
+    greedy = torch.tensor(
+        [p.temperature <= 0 for p in sampling_params], dtype=torch.bool, device=logits.device
+    )
+    if bool(greedy.any()):
+        best = probs.argmax(dim=-1, keepdim=True)
+        greedy_logits = torch.full_like(rows, float("-inf"))
+        greedy_logits.scatter_(1, best, 0.0)
+        rows = torch.where(greedy.unsqueeze(-1), greedy_logits, rows)
+        probs = torch.softmax(rows, dim=-1)
+    return probs
+
+
+def batch_sample(logits: torch.Tensor, sampling_params, generator: torch.Generator | None = None) -> torch.Tensor:
+    """批量采样：logits [N, vocab] → 采样后的 token id [N]（保持 device 张量）。"""
+    probs = batch_sampling_probs(logits, sampling_params)
+    return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+
+
