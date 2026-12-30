@@ -167,3 +167,86 @@ def test_w8a16_linear_triton_matches_torch():
     assert torch.allclose(y_tri.cpu().float(), y_ref.float(), atol=1e-2, rtol=1e-2), (
         f"triton vs torch max diff {(y_tri.cpu().float() - y_ref.float()).abs().max().item()}"
     )
+
+
+# ---------------------------------------------------------------------------
+# O2 剩余：embed_tokens int8 per-row（查表 + 反量化）
+# ---------------------------------------------------------------------------
+def _quant_int8_per_row(w: torch.Tensor):
+    """与 quantize_w4a16.py / gptq_calibrate.py 的 --embed-int8 同口径。"""
+    wf = w.detach().float()
+    s = (wf.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+    w8 = torch.clamp(torch.round(wf / s.unsqueeze(1)), -127, 127).to(torch.int8)
+    return w8, s.to(torch.float16)
+
+
+def _tiny_model(hidden=16, vocab=64, with_int8_embed=False):
+    from miniserve.config import ModelConfig
+    from miniserve.model.qwen2 import Qwen2ForCausalLM
+
+    mc = ModelConfig(
+        vocab_size=vocab, hidden_size=hidden, intermediate_size=32,
+        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+        attention_bias=True,
+    )
+    g = torch.Generator().manual_seed(11)
+    w = {
+        "embed_tokens": (torch.randn(vocab, hidden, generator=g) * 0.2).to(torch.float16),
+        "norm": torch.ones(hidden, dtype=torch.float16),
+        "lm_head": (torch.randn(vocab, hidden, generator=g) * 0.2).to(torch.float16),
+    }
+    n_head = 2
+    n_kv = 1
+    head_dim = hidden // n_head
+    qkv_out = hidden + 2 * (n_kv * head_dim)   # q=hidden, k/v=n_kv*head_dim
+    for i in range(1):
+        w[f"layers.{i}.input_layernorm"] = torch.ones(hidden, dtype=torch.float16)
+        w[f"layers.{i}.post_attention_layernorm"] = torch.ones(hidden, dtype=torch.float16)
+        w[f"layers.{i}.self_attn.qkv"] = (torch.randn(qkv_out, hidden, generator=g) * 0.1).to(torch.float16)
+        w[f"layers.{i}.self_attn.o_proj"] = (torch.randn(hidden, hidden, generator=g) * 0.1).to(torch.float16)
+        w[f"layers.{i}.mlp.gate_up"] = (torch.randn(32 * 2, hidden, generator=g) * 0.1).to(torch.float16)
+        w[f"layers.{i}.mlp.down_proj"] = (torch.randn(hidden, 32, generator=g) * 0.1).to(torch.float16)
+    if with_int8_embed:
+        w8, sc = _quant_int8_per_row(w["embed_tokens"])
+        del w["embed_tokens"]
+        return Qwen2ForCausalLM(mc, w, device=torch.device("cpu"),
+                                quantized={"embed_tokens_int8": (w8, sc)}), w8, sc
+    return Qwen2ForCausalLM(mc, w, device=torch.device("cpu")), None, None
+
+
+def test_embed_tokens_int8_matches_dequant_reference():
+    """int8 查表反量化 vs 显式 dequant（w8.float() * scales[:,None]）逐位一致。"""
+    m, w8, sc = _tiny_model(with_int8_embed=True)
+    assert m.embed_tokens_int8 is not None
+    assert "embed_tokens" not in m.weights  # 量化后 fp16 权重已丢弃
+    ids = torch.tensor([0, 3, 5, 63])
+    y = m._embed(ids).float()
+    w_deq = w8.float() * sc.float().unsqueeze(1)
+    y_ref = w_deq[ids]
+    assert torch.allclose(y, y_ref, atol=1e-3, rtol=1e-3), \
+        f"max diff {(y - y_ref).abs().max().item()}"
+
+
+def test_embed_tokens_int8_close_to_fp16():
+    """int8 per-row 查表 vs fp16 原权重：余弦相似度应 ≥ 0.999（7bit 量化误差很小）。"""
+    m_fp, _, _ = _tiny_model(with_int8_embed=False)
+    m_q, w8, sc = _tiny_model(with_int8_embed=True)
+    ids = torch.arange(64)
+    y_fp = m_fp._embed(ids).float()
+    y_q = m_q._embed(ids).float()
+    cos = torch.nn.functional.cosine_similarity(y_fp.flatten(), y_q.flatten(), dim=0).item()
+    assert cos > 0.999, f"余弦相似度 {cos:.5f} 过低"
+
+
+def test_embed_tokens_int8_forward_equivalence():
+    """整模型 forward：int8 embed 版与 fp16 版 greedy argmax 一致（小模型上应非常接近）。"""
+    m_fp, _, _ = _tiny_model(with_int8_embed=False)
+    m_q, w8, sc = _tiny_model(with_int8_embed=True)
+    ids = torch.tensor([[0, 1, 2, 3]])
+    with torch.no_grad():
+        l_fp = m_fp.forward(ids, is_prefill=True)[0]
+        l_q = m_q.forward(ids, is_prefill=True)[0]
+    assert l_fp.shape == l_q.shape
+    # 量化后 logits 有微小差异，但 argmax 应大概率一致（允许极小差异）
+    agree = (l_fp.argmax(-1) == l_q.argmax(-1)).float().mean().item()
+    assert agree >= 0.75, f"argmax 一致率 {agree}"

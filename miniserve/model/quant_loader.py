@@ -48,6 +48,12 @@ def load_quantized_weights(model_dir: str | Path) -> Tuple[Dict[str, torch.Tenso
         elif k == "w4a16.lm_head_int8.scales":
             quantized.setdefault("lm_head_int8", (None, None))  # type: ignore[assignment]
             quantized["lm_head_int8"] = (quantized["lm_head_int8"][0], v)
+        elif k == "w4a16.embed_tokens_int8.w8":
+            quantized.setdefault("embed_tokens_int8", (None, None))  # type: ignore[assignment]
+            quantized["embed_tokens_int8"] = (v, quantized["embed_tokens_int8"][1])
+        elif k == "w4a16.embed_tokens_int8.scales":
+            quantized.setdefault("embed_tokens_int8", (None, None))  # type: ignore[assignment]
+            quantized["embed_tokens_int8"] = (quantized["embed_tokens_int8"][0], v)
         elif k.startswith("w4a16."):
             rest = k[len("w4a16."):]
             # rest 形如 `layers.3.self_attn.qkv.qweight` 或 `....scales`

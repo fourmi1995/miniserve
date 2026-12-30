@@ -168,6 +168,8 @@ class Qwen2ForCausalLM:
         存在 quantized 的层走 `w4a16_linear`，其余（embed/norm）仍用 fp16。
         `lm_head` 可选 int8 per-row 量化：键为 `lm_head_int8`，值为
         `(w8 int8 [vocab, hidden], scale fp16 [vocab])`，存在时走 `w8a16_linear`。
+        `embed_tokens` 可选 int8 per-row 量化：键为 `embed_tokens_int8`，同一口径，
+        查表后按行乘 scale 反量化（O2 剩余部分）。
         """
         self.config = config
         self.device = device or torch.device("cpu")
@@ -175,6 +177,7 @@ class Qwen2ForCausalLM:
         self.quantized: Optional[dict] = None
         self.quant_group_size = quant_group_size
         self.lm_head_int8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self.embed_tokens_int8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         if quantized is not None:
             self.quantized = {
                 k: (qw.to(self.device), sc.to(self.device)) for k, (qw, sc) in quantized.items()
@@ -182,8 +185,24 @@ class Qwen2ForCausalLM:
             lm8 = self.quantized.pop("lm_head_int8", None)
             if lm8 is not None:
                 self.lm_head_int8 = lm8
-        self.dtype = self.weights["embed_tokens"].dtype
+            em8 = self.quantized.pop("embed_tokens_int8", None)
+            if em8 is not None:
+                self.embed_tokens_int8 = em8
+                # 量化后 embed_tokens 的 fp16 权重不再需要（省显存）
+                self.weights.pop("embed_tokens", None)
+        self.dtype = (
+            self.embed_tokens_int8[1].dtype
+            if self.embed_tokens_int8 is not None
+            else self.weights["embed_tokens"].dtype
+        )
         self.rotary = RotaryEmbedding(config, self.device)
+
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """embedding 查表；`embed_tokens_int8` 存在时走 int8 表 + per-row scale 反量化。"""
+        if self.embed_tokens_int8 is not None:
+            w8, sc = self.embed_tokens_int8
+            return F.embedding(input_ids, w8).to(sc.dtype) * sc[input_ids].unsqueeze(-1)
+        return F.embedding(input_ids, self.weights["embed_tokens"])
 
     def _linear(self, x: torch.Tensor, bias: Optional[torch.Tensor] = None,
                 name: Optional[str] = None) -> torch.Tensor:
@@ -310,7 +329,7 @@ class Qwen2ForCausalLM:
             position_ids = torch.arange(past_len, past_len + q_len, device=input_ids.device)
             position_ids = position_ids.unsqueeze(0).expand(b, -1)
 
-        hidden = F.embedding(input_ids, w["embed_tokens"])
+        hidden = self._embed(input_ids)
         cos, sin = self.rotary.cos_sin(position_ids, hidden.dtype)
 
         for i in range(cfg.num_hidden_layers):
@@ -365,7 +384,7 @@ class Qwen2ForCausalLM:
         w = self.weights
         T = input_ids.shape[0]
         n_seq = len(cu_seqlens) - 1
-        hidden = F.embedding(input_ids, w["embed_tokens"])            # [T, hidden]
+        hidden = self._embed(input_ids)                                # [T, hidden]
         cos, sin = self.rotary.cos_sin(positions.unsqueeze(0), hidden.dtype)
         # cos/sin: [1, 1, T, head_dim] -> 取 [T, 1, head_dim]，与 q 的 [T, n_head, hd] 广播
         cos = cos[0, 0].unsqueeze(1)

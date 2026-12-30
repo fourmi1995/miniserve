@@ -50,6 +50,8 @@ def main() -> None:
     ap.add_argument("--keep-fp16", default="", help="用逗号分隔的层名后缀，这些层不量化")
     ap.add_argument("--lm-head-int8", action="store_true",
                     help="lm_head 走 int8 per-row（额外省 ~半份 lm_head 显存，见 roadmap O2）")
+    ap.add_argument("--embed-int8", action="store_true",
+                    help="embed_tokens 走 int8 per-row 查表（O2 剩余：再省 ~0.23 GB）")
     args = ap.parse_args()
 
     from safetensors.torch import save_file
@@ -76,6 +78,14 @@ def main() -> None:
             w8 = torch.clamp(torch.round(wf / s.unsqueeze(1)), -127, 127).to(torch.int8)
             quant_tensors["w4a16.lm_head_int8.w8"] = w8.cpu()
             quant_tensors["w4a16.lm_head_int8.scales"] = s.to(torch.float16).cpu()
+            continue
+        if args.embed_int8 and name == "embed_tokens":
+            # 与 lm_head 同口径：int8 per-row（行 = 词表条目）
+            wf = t.detach().float()
+            s = (wf.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+            w8 = torch.clamp(torch.round(wf / s.unsqueeze(1)), -127, 127).to(torch.int8)
+            quant_tensors["w4a16.embed_tokens_int8.w8"] = w8.cpu()
+            quant_tensors["w4a16.embed_tokens_int8.scales"] = s.to(torch.float16).cpu()
             continue
         if is_linear and not skip and t.ndim == 2 and t.shape[1] % args.group_size == 0:
             qw, sc = quantize_w4a16(t, group_size=args.group_size)
@@ -109,6 +119,7 @@ def main() -> None:
         "symmetric": True,
         "format": "int4 packed into int32, 8 per int32 along K",
         "lm_head_int8": bool(args.lm_head_int8),
+        "embed_tokens_int8": bool(args.embed_int8),
     }
     (out_dir / "w4a16_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 

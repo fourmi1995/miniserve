@@ -138,6 +138,8 @@ def main() -> None:
     ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     ap.add_argument("--lm-head-int8", action="store_true",
                     help="lm_head 走 int8 per-row（与 quantize_w4a16.py 同口径）")
+    ap.add_argument("--embed-int8", action="store_true",
+                    help="embed_tokens 走 int8 per-row 查表（O2 剩余，与 quantize_w4a16.py 同口径）")
     ap.add_argument("--calib-file", default=None,
                     help="（O3）额外的校准语料：纯文本文件，按行/段落切（每行一段）；"
                          "与内置 CALIB_TEXTS + workload prompts 合并后按 --calib-size 截断")
@@ -195,6 +197,13 @@ def main() -> None:
             quant_tensors["w4a16.lm_head_int8.w8"] = w8.cpu()
             quant_tensors["w4a16.lm_head_int8.scales"] = s.to(torch.float16).cpu()
             continue
+        if args.embed_int8 and name == "embed_tokens":
+            wf = t.detach().float()
+            s = (wf.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+            w8 = torch.clamp(torch.round(wf / s.unsqueeze(1)), -127, 127).to(torch.int8)
+            quant_tensors["w4a16.embed_tokens_int8.w8"] = w8.cpu()
+            quant_tensors["w4a16.embed_tokens_int8.scales"] = s.to(torch.float16).cpu()
+            continue
         if is_linear and t.ndim == 2 and t.shape[1] % args.group_size == 0 and name in hessians:
             # Hessian 常驻 CPU 省显存，量化这一层时再搬到权重所在设备
             qw, sc = gptq_quantize(
@@ -236,6 +245,7 @@ def main() -> None:
         "symmetric": True,
         "format": "int4 packed into int32, 8 per int32 along K",
         "lm_head_int8": bool(args.lm_head_int8),
+        "embed_tokens_int8": bool(args.embed_int8),
     }
     (out_dir / "w4a16_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
