@@ -267,7 +267,7 @@ sector；N 小的层 CTA 数不足。要赢需要 cutlass 级别的 B 经 smem +
 |---|---|---|
 | **GPTQ 校准** | ppl +23.69% → **+1.47%**；贪心 40 → 142/256 | 精度问题解决，速度不变（5.15 ms） |
 | **int8 KV cache** | KV 池 224 → **114 MB（−49%）**；TPOT 5.22 → 6.08 ms | 省一半 KV 显存，代价是 16% 延迟；ppl 不变 |
-| **prefix cache** | TTFT 91.9 → **30.9 ms（2.97×）** | 512 token 共享前缀；输出逐字节一致 |
+| **prefix cache** | 串行 TTFT 91.9 → **30.9 ms（2.97×）**；并发 **10.8×**、blocks_peak −82%；HTTP 共享前缀 **9~10.6×** | 512 token 共享前缀；输出逐字节一致；O6 补齐并发/HTTP 读数 + LRU 驱逐策略 |
 | **投机解码** | α 0.60~0.71；vs eager **2.2×**（64 token 4.2×）、vs 开图基线 0.67~0.91（64 token 0.906） | 输出 4/4 逐位一致；三条前向全走 CUDA Graph + pending 拼接（q_len=γ+1）；仍**未超过纯开图逐 token**——分量实测瓶颈已转到 draft 单步 2.8ms（见 §9.4 诚实归因） |
 | **混合 step 图化（O4）** | TTFT 27~37 → **0.8~1.2 ms（24~38×）** | 含 prefill 的 step 也进 CUDA Graph（T 分桶 + 静态 `sidx`/`last_indices`）；b1/4/8/16 无回退，吞吐 +2~5.5% |
 

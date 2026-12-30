@@ -555,6 +555,30 @@ block_size=16，warmup 一条把前缀写进缓存后测后续请求。
   吞吐 3.1×；输出逐字节一致。并发时共享前缀块只分配/计算一次，这才是 prefix cache
   显存收益兑现的场景（串行时 3.0× / 块数不变）。
 
+**O6 完成：HTTP 层共享前缀压测 + 驱逐策略**
+
+HTTP 层（`bench_http.py --shared-prefix shared_prefix.txt`，512 token 共享 system prompt
++ 16 条不同 prompt，max_tokens=32，流式 SSE，2 次取最快，3080Ti 1.5B fp16）：
+
+| 并发 | OFF TTFT p50 | **ON TTFT p50** | TTFT 加速 | OFF 吞吐 | **ON 吞吐** | 吞吐加速 |
+|---|---|---|---|---|---|---|
+| 1 | 75.05 ms | **25.43** | 2.95× | 99.7 | **118.3** | 1.19× |
+| 4 | 268.71 | **29.08** | **9.24×** | 220.0 | **379.8** | 1.73× |
+| 8 | 495.24 | **46.53** | **10.6×** | 285.2 | **606.4** | 2.13× |
+| 16 | 775.30 | **78.21** | **9.9×** | 340.0 | **910.5** | 2.68× |
+
+- 端到端 HTTP 线同样兑现（与引擎内 `--concurrent` 的 10.8× 一致）：高并发把
+  前缀 prefill 从「每请求各算一次」变成「只算一次」，TTFT 9~10.6×、吞吐 2.1~2.7×；
+- 并发 1 只有 2.95×（单请求没有排队放大，接近引擎内串行 3.05×）；
+- tpot 基本持平（7.8 → 7.9 ms；并发 16 从 22.5 → 15.0 ms，prefill 抢占少后反而更好）。
+
+**驱逐策略（LRU 上限）**：`CacheConfig.prefix_cache_max_entries`（新增，0 = 不限制，
+默认）；`PagedKVCache._prefix_lru` 用 dict 保序维护 LRU（命中/注册时挪到末尾，
+超限时 pop 最久未命中的索引条目），`prefix_evictions` 计数；只删索引、不动物理块。
+`tests/test_prefix_cache.py` 新增 3 个用例（容量上限、touch 保 hot、0 不限制）。
+当前默认 0（不限制）—— 实测前缀条目数（并发 8 条共享 512 token = 40 条）远小于
+块数预算（512 块），限制条目数暂无必要，留作长跑/多租户时的安全阀。
+
 ### 9.4 投机解码（target 1.5B + draft 0.5B）
 
 三条前向全部走 CUDA Graph：draft 逐 token 猜 → `CudaGraphRunner`（batch=1）；
@@ -706,6 +730,7 @@ llm 权重里剩下最大的一块；查表是 memory-bound，读 467 MB/token �
 | `quant_w4a16_kv_int8.json` | W4A16 + int8 KV cache（显存 / TPOT / ppl） |
 | `prefix_cache.json` | prefix cache 开关对照（TTFT / 块占用 / 输出一致性） |
 | `prefix_cache_concurrent.json` | O6：并发共享前缀对照（TTFT 10.8× / blocks_peak −82%） |
+| `http_shared_prefix.json` | O6：HTTP 共享前缀对照（OFF vs `--prefix-cache`，TTFT 9~10.6×） |
 | `speculative.json` | 投机解码 γ=2/3/4 扫描（α / 加速比 / 逐位一致率；O1 pending 拼接版） |
 | `speculative_3b.json` | 3B target + 0.5B draft 的投机扫描（「draft 相对更小」假设验证） |
 | `quant_w4a16_lm8.json` | w4a16 RTN + `lm_head` int8 per-row（O2） |

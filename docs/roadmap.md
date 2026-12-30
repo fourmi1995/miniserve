@@ -144,7 +144,7 @@
   整批采样，engine.step() 一次采样一次 `.tolist()`；与逐条参考实现 max prob diff = 0.0。
   `--temperature` 档的 bench_engine 数据尚未补（留待后续）。
 
-### O6 · prefix cache：并发/HTTP 读数 + 驱逐策略（P3）
+### O6 · prefix cache：并发/HTTP 读数 + 驱逐策略（P3）—— **已完成**
 
 - **问题**：只测了单请求串行 TTFT（91.9→30.9 ms）；串行提交时 `blocks_peak` 不变（34），
   显存/吞吐收益只在「多请求并发共享同一前缀」时出现，目前没有数据；也没有缓存容量上限/
@@ -158,7 +158,14 @@
   8 条同前缀（512 token）请求同时提交，TTFT **440.56 → 40.75 ms（10.8×）**、
   `blocks_peak` **272 → 48（−82%）**、吞吐 209 → 650 tok/s、输出逐字节一致；
   串行档 TTFT 82.0 → 26.9 ms（3.05×，与旧数据 2.97× 一致）。
-  **未做**：前缀驱逐/LRU 上限策略、HTTP 层共享前缀压测。
+- **O6 完成（HTTP 共享前缀 + LRU 驱逐，2026-12-30，见 §2.11）**：
+  - **HTTP 层**（`bench_http.py --shared-prefix`，512 token 共享 system prompt + 16 条
+    不同 prompt，max_tokens=32）：TTFT p50 OFF/ON = 75.1/**25.4** ms（并发 1，2.95×）、
+    268.7/**29.1**（4，**9.24×**）、495.2/**46.5**（8，**10.6×**）、775.3/**78.2**（16，**9.9×**）；
+    吞吐 99.7→118.3、220→380、285→606、340→**911** tok/s（2.1~2.7×）；tpot 基本持平。
+  - **驱逐策略**：`CacheConfig.prefix_cache_max_entries`（默认 0 不限制）+
+    `PagedKVCache._prefix_lru`（dict 保序 LRU，命中/注册挪末尾、超限 pop 最旧）+
+    `prefix_evictions` 计数；只删索引不动物理块。单测 3 个（`tests/test_prefix_cache.py`）。
 
 ### O7 · 服务层补齐（P3）—— **已完成大部分：/v1/completions、stop、/metrics、背压 429；logprobs / tools 明确 400**
 
@@ -462,6 +469,30 @@
 - **踩坑**：`F.embedding(ids, w8_int8)` 返回 int8 → 必须 `.to(sc.dtype)` 再乘 scale；
   测试里 tiny 模型 qkv 的 out 维度要算对（`hidden + 2*n_kv*head_dim`，不是 `2*hidden`）。
 
+### 2.11 O6 · prefix cache HTTP 共享前缀 + 驱逐策略
+
+- **问题**：只测了引擎内并发（`bench_prefix_cache.py --concurrent`），没有 HTTP 层数据；
+  前缀索引无容量上限（条目只在块被覆写时清理，等于只能等块被复用）。
+- **改进**：
+  - `benchmarks/bench_http.py` 加 `--shared-prefix <file>`：每条请求前置同一段长前缀
+    （512 token system prompt），其余 prompt 不同 → 只有第一条算全量 prefill；
+  - `CacheConfig.prefix_cache_max_entries`（0 = 不限制，默认）+ `PagedKVCache._prefix_lru`
+    （dict 保序：注册/命中挪到末尾，超限 pop 最旧的索引条目）+ `prefix_evictions` 计数；
+    `_evict_prefix_on_allocate` / `free_all` 同步清 LRU。
+- **结果（HTTP，3080Ti 1.5B fp16，`http_shared_prefix.json`）**：
+
+  | 并发 | OFF TTFT | **ON TTFT** | 加速 | OFF 吞吐 | **ON 吞吐** |
+  |---|---|---|---|---|---|
+  | 1 | 75.05 ms | **25.43** | 2.95× | 99.7 | **118.3** |
+  | 4 | 268.71 | **29.08** | **9.24×** | 220.0 | **379.8** |
+  | 8 | 495.24 | **46.53** | **10.6×** | 285.2 | **606.4** |
+  | 16 | 775.30 | **78.21** | **9.9×** | 340.0 | **910.5** |
+
+  与引擎内并发 10.8× 一致；tpot 持平或更好（并发 16：22.5 → 15.0 ms）。
+- **验证**：本地 pytest 72 passed / 14 skipped；GPU 85 passed / 1 deselected。
+- **踩坑**：服务端 `nohup ... &` 在 ssh 非交互 shell 里会被 SIGHUP 杀掉 →
+  用 `setsid nohup ... < /dev/null &` 才能稳定后台拉起 uvicorn。
+
 ---
 
 ## 3. 后续安排（建议顺序与验收门槛）
@@ -473,10 +504,10 @@
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **完成**（混合图 TTFT 24~38×，§2.9） | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | **完成**（中文维基 4096 token：ppl 32.35 / +7.13%，优于英文 wikitext 40.14，仍不如 512-token 中文 30.64） | 校准集需同时匹配目标域 + 内容分布 | 结果落盘 + 文档同步 |
-| 6 | O6~O9 | O6 并发数据完成（TTFT 10.8×、peak −82%，驱逐策略未做）；O7 已完成大部分；O8/O9 未做 | 按需 | — |
+| 6 | O6~O9 | **O6 完成**（HTTP 共享前缀 TTFT 9~10.6× + LRU 驱逐策略，§2.11）；O7 已完成大部分；O8/O9 未做 | 按需 | — |
 
 **每项完成后的固定流水线**：
-本地 `pytest tests/ -q`（69 passed / 14 skipped，`test_concurrent_throughput_beats_serial`
+本地 `pytest tests/ -q`（72 passed / 14 skipped，`test_concurrent_throughput_beats_serial`
 与 `test_w4a16_group_size_choice_changes_fidelity` 偶发抖动可单独重跑）→ 推送 → 3080Ti `git pull`（先清掉未跟踪的
 `benchmarks/results/*.json`）→ 跑对应 bench → 把新指标写进 `benchmarks/results/*.json`
 与 `benchmark.md` / `design.md` / `plan.md` / 本文 → commit + push。
