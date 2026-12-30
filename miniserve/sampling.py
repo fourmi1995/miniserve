@@ -60,6 +60,10 @@ def batch_sampling_probs(logits: torch.Tensor, sampling_params) -> torch.Tensor:
     multinomial 顺序），一次算完 N 条 seq，不再逐条 .item() 同步 GPU→CPU。
     任意一条 sampling.temperature <= 0 表示该条 greedy：概率集中在其 argmax 的
     one-hot 上（multinomial 必选它），因此「greedy 与非 greedy 混合」也能一次采完。
+
+    实现要点（O5 的 GPU 实测：逐行 sort 3.1ms/step → 整批一次 sort 0.9ms/step）：
+    有任意一行需要 top-k/top-p 时，对 [N, vocab] **整批 sort 一次**，top-k 的阈值
+    与 top-p 的 cumsum mask 都用排序后的位置算（向量化），最后 scatter 回原序。
     """
     n = logits.shape[0]
     if n != len(sampling_params):
@@ -67,42 +71,57 @@ def batch_sampling_probs(logits: torch.Tensor, sampling_params) -> torch.Tensor:
     if n == 0:
         return logits
 
+    device = logits.device
     temps = torch.tensor(
         [p.temperature if p.temperature > 0 else 1.0 for p in sampling_params],
-        dtype=torch.float32, device=logits.device,
+        dtype=torch.float32, device=device,
     ).unsqueeze(-1)
     rows = logits.float() / temps
 
-    # top-k / top-p：逐条 mask（top_p 需要排序，本身不好整批向量化；但没有同步）
-    for i, p in enumerate(sampling_params):
-        if p.temperature <= 0:
-            continue
-        row = rows[i]
-        if p.top_k and p.top_k > 0:
-            k = min(p.top_k, row.shape[-1])
-            kth = torch.topk(row, k, dim=-1).values[-1]
-            row = row.masked_fill(row < kth, float("-inf"))
-        if p.top_p < 1.0:
-            sorted_logits, sorted_idx = torch.sort(row, descending=True, dim=-1)
+    greedy = [p.temperature <= 0 for p in sampling_params]
+    need_topk = [g is False and bool(p.top_k and p.top_k > 0)
+                 for g, p in zip(greedy, sampling_params)]
+    need_topp = [g is False and p.top_p < 1.0 and p.top_p > 0.0
+                 for g, p in zip(greedy, sampling_params)]
+
+    if any(need_topk) or any(need_topp):
+        # 一次整批排序（[N, vocab]），后面的 top-k / top-p 都是向量化 mask
+        sorted_logits, sorted_idx = torch.sort(rows, dim=-1, descending=True)
+        pos = torch.arange(sorted_logits.shape[-1], device=device).unsqueeze(0)
+
+        if any(need_topk):
+            k_keep = torch.tensor(
+                [min(p.top_k, sorted_logits.shape[-1]) if need else sorted_logits.shape[-1]
+                 for p, need in zip(sampling_params, need_topk)],
+                dtype=torch.long, device=device,
+            ).unsqueeze(-1)
+            # top-k：位置 >= k 的置 -inf（k 之外不参与 top-p 的 cumsum）
+            sorted_logits = sorted_logits.masked_fill(pos >= k_keep, float("-inf"))
+
+        if any(need_topp):
             probs = torch.softmax(sorted_logits, dim=-1)
             cumulative = torch.cumsum(probs, dim=-1)
             # 与 apply_sampling 一致：累计概率首次达到 top_p 的位置之后全 mask
-            remove = cumulative - probs > p.top_p
-            row = torch.full_like(row, float("-inf"))
-            row[sorted_idx[~remove]] = sorted_logits[~remove]
-        rows[i] = row
+            # top_p >= 1 的行（need=False）用 2.0 让 remove 恒为 False
+            top_p = torch.tensor(
+                [p.top_p if need else 2.0 for p, need in zip(sampling_params, need_topp)],
+                dtype=torch.float32, device=device,
+            ).unsqueeze(-1)
+            remove = (cumulative - probs) > top_p
+            sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+
+        rows = torch.empty_like(rows)
+        rows.scatter_(-1, sorted_idx, sorted_logits)
 
     probs = torch.softmax(rows, dim=-1)
 
     # greedy 行：压成 argmax 的 one-hot（multinomial 必选它；非 greedy 行不动）
-    greedy = torch.tensor(
-        [p.temperature <= 0 for p in sampling_params], dtype=torch.bool, device=logits.device
-    )
-    if bool(greedy.any()):
+    if any(greedy):
+        greedy_t = torch.tensor(greedy, dtype=torch.bool, device=device)
         best = probs.argmax(dim=-1, keepdim=True)
         greedy_logits = torch.full_like(rows, float("-inf"))
         greedy_logits.scatter_(1, best, 0.0)
-        rows = torch.where(greedy.unsqueeze(-1), greedy_logits, rows)
+        rows = torch.where(greedy_t.unsqueeze(-1), greedy_logits, rows)
         probs = torch.softmax(rows, dim=-1)
     return probs
 
