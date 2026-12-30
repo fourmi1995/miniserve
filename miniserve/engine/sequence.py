@@ -48,6 +48,11 @@ class Sequence:
     kv: object = None            # SequenceKVCache（paged 模式），由 engine 挂上
     finish_reason: str = ""
 
+    # O9-b：swap-on-preempt。被抢占时 KV 不丢弃而是挪到 CPU（`swapped_kv` 非 None
+    # 表示「KV 在 CPU 上、物理块已归还」）；下次被调度回来时先 swap_in 拷回。
+    # 为 None 时是普通状态（或无 swap 支持，走 recompute）。
+    swapped_kv: object = None
+
     # O7：logprobs（仅当请求要时才由 engine 填；默认关闭不影响性能）
     return_logprobs: bool = False
     top_logprobs: int = 0
@@ -113,6 +118,14 @@ class Sequence:
         token 一起再算一遍 —— 这就是 recompute 抢占的语义。
         """
         self.num_computed_tokens = 0
+        self.first_token_time = None
+        self.last_token_time = None
+        self.status = SequenceStatus.WAITING
+
+    def reset_for_swap(self, swapped) -> None:
+        """O9-b：swap 式抢占。`num_computed_tokens` 保留（KV 在 CPU 没丢），
+        只是把 KV 挪走（`swapped_kv` 记账）并回到 waiting。"""
+        self.swapped_kv = swapped
         self.first_token_time = None
         self.last_token_time = None
         self.status = SequenceStatus.WAITING

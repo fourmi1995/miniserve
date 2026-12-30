@@ -354,6 +354,7 @@ class Qwen2ForCausalLM:
         last_indices: list[int],          # 每个 sequence 最后一个 token 在 T 维的索引
         static_decode: Optional[dict] = None,
         static_varlen: Optional[dict] = None,
+        return_all_logits: bool = False,
     ) -> torch.Tensor:
         """一次前向处理同一 step 里的多条 sequence（变长）。返回 [N, vocab] 的 logits。
 
@@ -600,7 +601,12 @@ class Qwen2ForCausalLM:
                 for i, c in enumerate(caches):
                     c.seq_len = seq_ends[i]
 
-            # 只对每条 sequence 的最后一个位置算 lm_head（省掉 prefill 中间位置的巨型 logits）
-            last_hidden = hidden[torch.tensor(last_indices, device=hidden.device)]
+            if return_all_logits:
+                # O9-c：多请求投机的验证步要「每条 seq 每个位置」的 logits
+                #（逐位比对接受/拒绝），不做 last_indices gather。
+                last_hidden = hidden
+            else:
+                # 只对每条 sequence 的最后一个位置算 lm_head（省掉 prefill 中间位置的巨型 logits）
+                last_hidden = hidden[torch.tensor(last_indices, device=hidden.device)]
         last_hidden = rms_norm(last_hidden, w["norm"], cfg.rms_norm_eps)
         return self._linear(last_hidden, name="lm_head")

@@ -56,6 +56,18 @@ def _is_pow2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
+def _next_pow2(n: int) -> int:
+    """≥ n 的最小 2 的幂（非 2 次幂的 shape 用「补到 2 次幂 + 边界 mask」交给 kernel）。
+
+    O9：之前 block_size / head_dim 不是 2 的幂时整个注意力算子退 torch 回退
+    （慢 ~10×）。kernel 侧只需把 `tl.arange` 的长度补到 2 次幂、多出来的位置
+    用 mask 屏蔽掉即可，数值与回退完全一致。
+    """
+    if n <= 1:
+        return 1
+    return 1 << (int(n) - 1).bit_length()
+
+
 # ===========================================================================
 # RMSNorm（含残差融合）
 # ===========================================================================
@@ -191,6 +203,7 @@ if TRITON_AVAILABLE:
         n_head,
         stride_tok, stride_head, stride_cos,
         HALF: tl.constexpr,
+        HEAD_DIM_HALF: tl.constexpr = None,
     ):
         # row = token * n_head + head
         row = tl.program_id(0)
@@ -198,14 +211,19 @@ if TRITON_AVAILABLE:
         head = row % n_head
         offs = tl.arange(0, HALF)
 
+        # HALF 已补齐到 2 的幂（head_dim 不是 2 的幂时，真实 half 长度是 HALF_N；
+        # 多出来的 offs 槽位不读不写）
+        HALF_N: tl.constexpr = HALF if HEAD_DIM_HALF is None else HEAD_DIM_HALF
+        mask = offs < HALF_N
+
         base = tok * stride_tok + head * stride_head
         cbase = tok * stride_cos
-        x1 = tl.load(X + base + offs).to(tl.float32)
-        x2 = tl.load(X + base + HALF + offs).to(tl.float32)
-        c1 = tl.load(COS + cbase + offs).to(tl.float32)
-        c2 = tl.load(COS + cbase + HALF + offs).to(tl.float32)
-        s1 = tl.load(SIN + cbase + offs).to(tl.float32)
-        s2 = tl.load(SIN + cbase + HALF + offs).to(tl.float32)
+        x1 = tl.load(X + base + offs, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(X + base + HALF_N + offs, mask=mask, other=0.0).to(tl.float32)
+        c1 = tl.load(COS + cbase + offs, mask=mask, other=0.0).to(tl.float32)
+        c2 = tl.load(COS + cbase + HALF_N + offs, mask=mask, other=0.0).to(tl.float32)
+        s1 = tl.load(SIN + cbase + offs, mask=mask, other=0.0).to(tl.float32)
+        s2 = tl.load(SIN + cbase + HALF_N + offs, mask=mask, other=0.0).to(tl.float32)
 
         # 对应 rotate_half 的 (-x2, x1) 形式：
         #   out[0:half]  = x1 * cos - x2 * sin
@@ -213,8 +231,8 @@ if TRITON_AVAILABLE:
         # （RoPE 里 cos[:half] == cos[half:]，这里仍分开取，保持表达式通用）
         o1 = x1 * c1 - x2 * s1
         o2 = x2 * c2 + x1 * s2
-        tl.store(OUT + base + offs, o1.to(OUT.dtype.element_ty))
-        tl.store(OUT + base + HALF + offs, o2.to(OUT.dtype.element_ty))
+        tl.store(OUT + base + offs, o1.to(OUT.dtype.element_ty), mask=mask)
+        tl.store(OUT + base + HALF_N + offs, o2.to(OUT.dtype.element_ty), mask=mask)
 
     def _rope_triton(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         # x: [T, h, hd]；cos/sin: [T, hd] 或 [T, 1, hd]
@@ -230,7 +248,8 @@ if TRITON_AVAILABLE:
             x.stride(0),                     # token 维 stride（= h*hd）
             x.stride(1),                     # head 维 stride（= hd）
             cos2.stride(0),
-            HALF=hd // 2,
+            HALF=_next_pow2(hd // 2),
+            HEAD_DIM_HALF=hd // 2,
         )
         return out
 
@@ -289,22 +308,32 @@ if TRITON_AVAILABLE:
         IS_INT8: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        BLOCK_T: tl.constexpr = None,
+        BLOCK_D_PAD: tl.constexpr = None,
     ):
+        # O9：BLOCK_SIZE / BLOCK_D 可能是「补到 2 的幂」的大小（非 2 次幂的 head_dim /
+        # block_size）。真实长度用 BLOCK_T / BLOCK_D_PAD（= 实际 block_size / head_dim）
+        # 做边界 mask，避免读到别的 block/head 的数据。
+        BLK_T = BLOCK_SIZE if BLOCK_T is None else BLOCK_T
+        BLK_DP = BLOCK_D if BLOCK_D_PAD is None else BLOCK_D_PAD
         seq = tl.program_id(0)
         head = tl.program_id(1)
         split = tl.program_id(2)
 
         kv_head = head // n_rep
         seq_len = tl.load(SL + seq)
-        n_blocks = (seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+        n_blocks = (seq_len + BLK_T - 1) // BLK_T
 
         start_b = split * blocks_per_split
         end_b = tl.minimum(start_b + blocks_per_split, n_blocks)
 
         offs_d = tl.arange(0, BLOCK_D)
         offs_t = tl.arange(0, BLOCK_SIZE)
+        mask_d = offs_d < BLK_DP
+        mask_t = offs_t < BLK_T
 
-        q = tl.load(Q + seq * stride_qn + head * stride_qh + offs_d).to(tl.float32)
+        q = tl.load(Q + seq * stride_qn + head * stride_qh + offs_d,
+                    mask=mask_d, other=0.0).to(tl.float32)
 
         m_i = -float("inf")
         l_i = 0.0
@@ -314,19 +343,21 @@ if TRITON_AVAILABLE:
             blk = tl.load(BT + seq * stride_btn + bi * stride_btb)
             k_base = blk.to(tl.int64) * stride_kb + kv_head * stride_kh
             k = tl.load(
-                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :]
+                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :],
+                mask=mask_t[:, None] & mask_d[None, :], other=0.0,
             ).to(tl.float32)
             if IS_INT8:
                 # scale 布局 [num_blocks, block_size, n_kv]，与 KV 的 stride 不同
                 ks = tl.load(
-                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh,
+                    mask=mask_t, other=0.0,
                 ).to(tl.float32)
                 k = k * ks[:, None]
 
             qk = tl.sum(q[None, :] * k, axis=1) * sm_scale
 
             # 该 block 内超出一个 seq_len 的位置要屏蔽
-            valid = (bi * BLOCK_SIZE + offs_t) < seq_len
+            valid = ((bi * BLK_T + offs_t) < seq_len) & mask_t
             qk = tl.where(valid, qk, -float("inf"))
 
             m_new = tl.maximum(m_i, tl.max(qk, axis=0))
@@ -336,10 +367,12 @@ if TRITON_AVAILABLE:
 
             v_base = blk.to(tl.int64) * stride_vb + kv_head * stride_vh
             v = tl.load(
-                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :]
+                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :],
+                mask=mask_t[:, None] & mask_d[None, :], other=0.0,
             ).to(tl.float32)
             if IS_INT8:
-                vs = tl.load(VS + blk.to(tl.int64) * stride_sb + kv_head * stride_sh + offs_t * stride_ss).to(tl.float32)
+                vs = tl.load(VS + blk.to(tl.int64) * stride_sb + kv_head * stride_sh + offs_t * stride_ss,
+                             mask=mask_t, other=0.0).to(tl.float32)
                 v = v * vs[:, None]
 
             acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
@@ -423,6 +456,11 @@ def paged_flash_decode(
         sl = seq_lens if (seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()) \
             else seq_lens.to(torch.int32).contiguous()
 
+        # O9：block_size / head_dim 不是 2 的幂时补到 2 次幂（kernel 内用真实长度做
+        # 边界 mask）。`tl.arange` 的硬要求，之前这种情况直接回退 torch。
+        blk_size = _next_pow2(block_size)
+        blk_d = _next_pow2(head_dim)
+
         _flash_decode_split_kernel[(n_seq, n_head, num_splits)](
             q.contiguous(), k_cache, v_cache, bt, sl,
             ks, vs,
@@ -438,8 +476,10 @@ def paged_flash_decode(
             sm_scale,
             blocks_per_split,
             IS_INT8=is_int8,
-            BLOCK_SIZE=block_size,
-            BLOCK_D=head_dim,
+            BLOCK_SIZE=blk_size,
+            BLOCK_D=blk_d,
+            BLOCK_T=block_size,
+            BLOCK_D_PAD=head_dim,
         )
 
         # 第二段：合并各 split（online softmax 的第二次归约）
@@ -511,7 +551,11 @@ if TRITON_AVAILABLE:
         IS_INT8: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        BLOCK_T: tl.constexpr = None,
+        BLOCK_D_PAD: tl.constexpr = None,
     ):
+        BLK_T = BLOCK_SIZE if BLOCK_T is None else BLOCK_T
+        BLK_DP = BLOCK_D if BLOCK_D_PAD is None else BLOCK_D_PAD
         t = tl.program_id(0)          # packed 里的第 t 个 query token
         head = tl.program_id(1)
 
@@ -522,27 +566,32 @@ if TRITON_AVAILABLE:
 
         offs_d = tl.arange(0, BLOCK_D)
         offs_t = tl.arange(0, BLOCK_SIZE)
+        mask_d = offs_d < BLK_DP
+        mask_t = offs_t < BLK_T
 
-        q = tl.load(Q + t * stride_qt + head * stride_qh + offs_d).to(tl.float32)
+        q = tl.load(Q + t * stride_qt + head * stride_qh + offs_d,
+                    mask=mask_d, other=0.0).to(tl.float32)
 
         m_i = -float("inf")
         l_i = 0.0
         acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
-        # 因果：block 索引 > q_pos // BLOCK_SIZE 的块整块都被屏蔽，不用读
-        n_blocks = (q_pos + BLOCK_SIZE) // BLOCK_SIZE
+        # 因果：block 索引 > q_pos // BLK_T 的块整块都被屏蔽，不用读
+        n_blocks = (q_pos + BLK_T) // BLK_T
 
         for bi in range(0, n_blocks):
             blk = tl.load(BT + seq * stride_btn + bi * stride_btb)
             k_base = blk.to(tl.int64) * stride_kb + kv_head * stride_kh
             k = tl.load(
-                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :]
+                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :],
+                mask=mask_t[:, None] & mask_d[None, :], other=0.0,
             ).to(tl.float32)
             if IS_INT8:
                 # 与 _flash_decode_split_kernel 相同：scale 布局
                 # [num_blocks, block_size, n_kv]，stride 与 KV 不同，单独传
                 ks = tl.load(
-                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh,
+                    mask=mask_t, other=0.0,
                 ).to(tl.float32)
                 k = k * ks[:, None]
             qk = tl.sum(q[None, :] * k, axis=1) * sm_scale
@@ -550,8 +599,9 @@ if TRITON_AVAILABLE:
             # 两个 mask 缺一不可：
             #   key_pos < seq_len —— 本 step 之后的位置还没写进池（含 chunked prefill 的尾块）
             #   key_pos <= q_pos —— causal
-            key_pos = bi * BLOCK_SIZE + offs_t
-            valid = (key_pos < seq_len) & (key_pos <= q_pos)
+            # 再加 mask_t：非 2 次幂的 block_size 补出来的 padding 槽位不算
+            key_pos = bi * BLK_T + offs_t
+            valid = (key_pos < seq_len) & (key_pos <= q_pos) & mask_t
             qk = tl.where(valid, qk, -float("inf"))
 
             m_new = tl.maximum(m_i, tl.max(qk, axis=0))
@@ -561,11 +611,13 @@ if TRITON_AVAILABLE:
 
             v_base = blk.to(tl.int64) * stride_vb + kv_head * stride_vh
             v = tl.load(
-                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :]
+                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :],
+                mask=mask_t[:, None] & mask_d[None, :], other=0.0,
             ).to(tl.float32)
             if IS_INT8:
                 vs = tl.load(
-                    VS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                    VS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh,
+                    mask=mask_t, other=0.0,
                 ).to(tl.float32)
                 v = v * vs[:, None]
             acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
@@ -574,6 +626,7 @@ if TRITON_AVAILABLE:
         tl.store(
             OUT + t * stride_on + head * stride_oh + offs_d,
             (acc / l_i).to(OUT.dtype.element_ty),
+            mask=mask_d,
         )
 
 
@@ -615,7 +668,11 @@ if TRITON_AVAILABLE:
         BLOCK_M: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        BLOCK_T: tl.constexpr = None,
+        BLOCK_D_PAD: tl.constexpr = None,
     ):
+        BLK_T = BLOCK_SIZE if BLOCK_T is None else BLOCK_T
+        BLK_DP = BLOCK_D if BLOCK_D_PAD is None else BLOCK_D_PAD
         tile = tl.program_id(0)       # tile 表里的第几个 tile
         head = tl.program_id(1)
 
@@ -628,6 +685,8 @@ if TRITON_AVAILABLE:
         offs_m = tl.arange(0, BLOCK_M)
         offs_d = tl.arange(0, BLOCK_D)
         offs_t = tl.arange(0, BLOCK_SIZE)
+        mask_d = offs_d < BLK_DP
+        mask_t = offs_t < BLK_T
 
         # 空槽位（tile_qlen == 0，静态图表 padding）：所有 mask 全 false、循环 0 次、
         # store mask 空 → 什么都不写。不用 `if qlen <= 0: return`（Triton 对运行时
@@ -640,13 +699,13 @@ if TRITON_AVAILABLE:
         # 这里不预先乘 sm_scale（fp16 乘 scale 再 dot 可能溢出），scale 在 fp32 输出上做。
         q = tl.load(
             Q + tok[:, None] * stride_qt + head * stride_qh + offs_d[None, :],
-            mask=valid_m[:, None], other=0.0,
+            mask=valid_m[:, None] & mask_d[None, :], other=0.0,
         )
 
         # 该 tile 内最大的 q_pos 决定 causal 范围（本 tile 的最后一个 query 能看到的
         # 最多）。q_pos 在 tile 内单调递增，但这里用 max 更稳（能覆盖非单调的调用）。
         q_pos_max = tl.max(tl.where(valid_m, q_pos, 0), axis=0)
-        n_blocks = tl.where(qlen > 0, (q_pos_max + BLOCK_SIZE) // BLOCK_SIZE, 0)
+        n_blocks = tl.where(qlen > 0, (q_pos_max + BLK_T) // BLK_T, 0)
 
         m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
         l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -656,12 +715,14 @@ if TRITON_AVAILABLE:
             blk = tl.load(BT + seq * stride_btn + bi * stride_btb)
             k_base = blk.to(tl.int64) * stride_kb + kv_head * stride_kh
             k = tl.load(
-                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :]
+                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :],
+                mask=mask_t[:, None] & mask_d[None, :], other=0.0,
             )
             if IS_INT8:
                 # int8 KV：先在 fp32 里乘回 scale，再转回 fp16 给 dot 用
                 ks = tl.load(
-                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh,
+                    mask=mask_t, other=0.0,
                 ).to(tl.float32)
                 k = (k.to(tl.float32) * ks[:, None]).to(Q.dtype.element_ty)
 
@@ -669,9 +730,10 @@ if TRITON_AVAILABLE:
             # fp16 输出会溢出成 inf → 整段 softmax NaN）
             qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale   # [BLOCK_M, BLOCK_SIZE]
 
-            key_pos = bi * BLOCK_SIZE + offs_t              # [BLOCK_SIZE]
+            key_pos = bi * BLK_T + offs_t                    # [BLOCK_SIZE]
             valid = (
                 valid_m[:, None]
+                & mask_t[None, :]
                 & (key_pos[None, :] < seq_len)
                 & (key_pos[None, :] <= q_pos[:, None])
             )
@@ -684,11 +746,13 @@ if TRITON_AVAILABLE:
 
             v_base = blk.to(tl.int64) * stride_vb + kv_head * stride_vh
             v = tl.load(
-                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :]
+                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :],
+                mask=mask_t[:, None] & mask_d[None, :], other=0.0,
             )
             if IS_INT8:
                 vs = tl.load(
-                    VS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                    VS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh,
+                    mask=mask_t, other=0.0,
                 ).to(tl.float32)
                 v = (v.to(tl.float32) * vs[:, None]).to(Q.dtype.element_ty)
 
@@ -701,7 +765,7 @@ if TRITON_AVAILABLE:
         tl.store(
             OUT + tok[:, None] * stride_on + head * stride_oh + offs_d[None, :],
             out.to(OUT.dtype.element_ty),
-            mask=valid_m[:, None],
+            mask=valid_m[:, None] & mask_d[None, :],
         )
 
 
@@ -818,7 +882,11 @@ def paged_varlen_attn(
     cu = cu_seqlens.to(torch.int64)
     n_seq = cu.shape[0] - 1
 
-    if q.is_cuda and _use(use_triton) and _is_pow2(block_size) and _is_pow2(head_dim):
+    if q.is_cuda and _use(use_triton):
+        # O9：block_size / head_dim 不是 2 的幂不再回退 torch —— 补到 2 次幂，
+        # kernel 内用 BLOCK_T / BLOCK_D_PAD（真实长度）做边界 mask。
+        blk_size = _next_pow2(block_size)
+        blk_d = _next_pow2(head_dim)
         bt = block_tables.to(torch.int32).contiguous()
         sl = seq_lens.to(torch.int32).contiguous()
         pos = positions.to(torch.int32).contiguous()
@@ -878,8 +946,10 @@ def paged_varlen_attn(
                 sm_scale,
                 IS_INT8=is_int8,
                 BLOCK_M=bq,
-                BLOCK_SIZE=block_size,
-                BLOCK_D=head_dim,
+                BLOCK_SIZE=blk_size,
+                BLOCK_D=blk_d,
+                BLOCK_T=block_size,
+                BLOCK_D_PAD=head_dim,
             )
             return out
 
@@ -909,8 +979,10 @@ def paged_varlen_attn(
             n_rep,
             sm_scale,
             IS_INT8=is_int8,
-            BLOCK_SIZE=block_size,
-            BLOCK_D=head_dim,
+            BLOCK_SIZE=blk_size,
+            BLOCK_D=blk_d,
+            BLOCK_T=block_size,
+            BLOCK_D_PAD=head_dim,
         )
         return out
 

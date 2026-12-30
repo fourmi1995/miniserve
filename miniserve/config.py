@@ -141,6 +141,10 @@ class SchedulerConfig:
     prefill_chunk_size: int = 512
     watermark: float = 0.01  # 触发抢占的空闲块水位
     enable_priority: bool = False
+    # O9-b：抢占时优先 swap（KV 挪 CPU，回来时拷回）而非 recompute（丢弃 KV 重算）。
+    # 默认 False 保持原行为（recompute 更简单、不需要 CPU 内存）；swap 需要 seq.kv
+    # 实现 swap_out/swap_in（PagedKVCache 的 SequenceKVCache 有）。
+    enable_swap: bool = False
 
 
 @dataclass

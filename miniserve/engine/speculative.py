@@ -274,3 +274,190 @@ class SpeculativeDecoder:
             d_cache.free()
 
         return SpeculativeOutput(token_ids=outputs, finish_reason="length", stats=stats)
+
+    # ------------------------------------------------------------------
+    # O9-c：多请求投机（batch 化 verify）
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def generate_batch(
+        self,
+        prompt_list: List[List[int]],
+        max_new_tokens: int = 64,
+        eos_token_id: Optional[int] = None,
+    ) -> List[SpeculativeOutput]:
+        """多个请求并行投机：每个 seq 独立猜/接受/回滚，只有 target 验证步合并成一次前向。
+
+        与单请求 `generate` 逐 seq 等价（贪心输出逐位一致）；只是把每个 seq 的
+        `[pending] + γ 候选` 拼成 packed varlen 一次 `forward_packed`：
+        验证步是 target 的大头（权重读一遍），N 条合做一次读权重 = 省 (N-1) 次权重读。
+        draft 仍按 seq 逐个猜（draft 是延迟受限的小模型，batch 化收益小）。
+
+        静态图（`VerifyGraphRunner`）只给单请求用：多请求 q_len 各不相同、N 不固定，
+        形状不能固定 → 走 eager `forward_packed`（内部 varlen kernel 已把 N 条并成
+        一次 launch）。
+        返回与 `prompt_list` 同序的 `SpeculativeOutput` 列表（stats 按请求累计）。
+        """
+        n = len(prompt_list)
+        out: List[SpeculativeOutput] = []
+        if n == 0:
+            return out
+        if n == 1:
+            return [self.generate(prompt_list[0], max_new_tokens, eos_token_id)]
+
+        # 每条 seq 的状态（与单请求 generate 的不变式相同）
+        stats = [SpeculativeStats() for _ in range(n)]
+        t_caches = [self.target_pool.allocate_sequence() for _ in range(n)]
+        d_caches = [self.draft_pool.allocate_sequence() for _ in range(n)]
+        outputs: List[List[int]] = [[] for _ in range(n)]
+        base = [len(p) for p in prompt_list]
+        pending: List[Optional[int]] = [None] * n
+        tl: List[torch.Tensor] = []
+
+        try:
+            # prefill：所有 prompt 拼成一次 packed 前向（target 与 draft 各一次）
+            cu = [0]
+            ids_t: List[int] = []
+            pos_t: List[int] = []
+            last_idx: List[int] = []
+            for i, p in enumerate(prompt_list):
+                ids_t.extend(p)
+                pos_t.extend(range(len(p)))
+                cu.append(cu[-1] + len(p))
+                last_idx.append(cu[-1] - 1)
+            dev = self.device
+            ids = torch.tensor(ids_t, dtype=torch.long, device=dev)
+            pos = torch.tensor(pos_t, dtype=torch.long, device=dev)
+            t_logits = self.target.forward_packed(ids, pos, cu, t_caches, last_idx)
+            d_logits = self.draft.forward_packed(ids, pos, cu, d_caches, last_idx)
+            for i in range(n):
+                tl.append(t_logits[i])
+                stats[i].num_target_forwards += 1
+                stats[i].num_draft_forwards += 1
+            d_last = [d_logits[i] for i in range(n)]    # 预测位置 base[i] 的 draft 分布
+
+            active = list(range(n))
+            while active:
+                # ---- 1) draft 猜 γ 个（逐 seq，每个 seq 仍用单步前向）----
+                gammas: List[int] = []
+                proposals: List[List[int]] = []
+                for i in active:
+                    remaining = max_new_tokens - len(outputs[i])
+                    gamma = min(self.gamma, remaining)
+                    gammas.append(max(0, gamma))
+                    if pending[i] is not None:
+                        # draft 先吃掉 pending（与单请求 generate 一致）
+                        dl = self._draft_step(pending[i], base[i], d_caches[i])
+                        stats[i].num_draft_forwards += 1
+                    else:
+                        dl = d_last[i]
+                    has_prefix = pending[i] is not None
+                    idx = 1 if has_prefix else 0
+                    first_pos = base[i] + idx
+                    cands: List[int] = []
+                    for j in range(gamma):
+                        tok = int(dl.argmax())
+                        cands.append(tok)
+                        if j < gamma - 1:
+                            dl = self._draft_step(tok, first_pos + j, d_caches[i])
+                            stats[i].num_draft_forwards += 1
+                    proposals.append(cands)
+
+                # ---- 2) target 一次前向验证所有 seq（packed varlen）----
+                v_ids: List[int] = []
+                v_pos: List[int] = []
+                v_cu = [0]
+                v_last: List[int] = []
+                for k, i in enumerate(active):
+                    vtok = ([pending[i]] if pending[i] is not None else []) + proposals[k]
+                    v_ids.extend(vtok)
+                    start = base[i]
+                    v_pos.extend(range(start, start + len(vtok)))
+                    v_cu.append(v_cu[-1] + len(vtok))
+                    v_last.append(v_cu[-1] - 1)
+                v_ids_t = torch.tensor(v_ids, dtype=torch.long, device=dev)
+                v_pos_t = torch.tensor(v_pos, dtype=torch.long, device=dev)
+                # 需要每个位置（不只是最后一个）的 logits → forward_packed 只给 last，
+                # 所以这里按「逐位置」算：把每条 seq 的 q_len=len(vtok) 切成 T 份单独做
+                # 一次 forward_packed 太碎；改为直接调用 varlen 路径拿全 T logits。
+                all_logits = self._forward_packed_all(v_ids_t, v_pos_t, v_cu,
+                                                      [t_caches[i] for i in active])
+
+                # ---- 3) 逐 seq 比对 / 接受 / 回滚 ----
+                for k, i in enumerate(active):
+                    gamma = gammas[k]
+                    vtok = ([pending[i]] if pending[i] is not None else []) + proposals[k]
+                    q_len = len(vtok)
+                    s0 = v_cu[k]
+                    t_out = all_logits[s0:s0 + q_len]           # [q_len, vocab]
+                    has_prefix = pending[i] is not None
+                    idx = 1 if has_prefix else 0
+                    pred = tl[i] if not has_prefix else t_out[0]
+                    accepted = 0
+                    for j in range(gamma):
+                        if int(pred.argmax()) == proposals[k][j]:
+                            accepted += 1
+                            pred = t_out[idx + j]
+                        else:
+                            break
+                    stats[i].num_accepted += accepted
+                    stats[i].num_draft_tokens += gamma
+                    stats[i].num_iterations += 1
+                    stats[i].num_target_forwards += 1
+
+                    remaining = max_new_tokens - len(outputs[i])
+                    new_tokens = proposals[k][:accepted]
+                    if accepted < gamma:
+                        new_tokens.append(int(pred.argmax()))
+                    elif remaining > gamma:
+                        new_tokens.append(int(pred.argmax()))
+                        stats[i].num_bonus_tokens += 1
+                    new_tokens = new_tokens[:remaining]
+                    outputs[i].extend(new_tokens)
+
+                    # KV 截断回确认前缀
+                    confirmed = base[i] + idx + accepted
+                    if t_caches[i].seq_len > confirmed:
+                        t_caches[i].truncate(confirmed)
+                    if d_caches[i].seq_len > confirmed:
+                        d_caches[i].truncate(confirmed)
+                    first_pos = base[i] + idx
+                    for ppos in range(d_caches[i].seq_len, confirmed):
+                        self._draft_step(proposals[k][ppos - first_pos], ppos, d_caches[i])
+                        stats[i].num_draft_forwards += 1
+
+                    pending[i] = new_tokens[accepted] if len(new_tokens) > accepted else None
+                    tl[i] = pred
+                    base[i] = confirmed
+
+                # 完成 / 继续
+                still: List[int] = []
+                for i in active:
+                    if len(outputs[i]) >= max_new_tokens:
+                        continue
+                    if eos_token_id is not None and outputs[i] and outputs[i][-1] == eos_token_id:
+                        continue
+                    still.append(i)
+                active = still
+        finally:
+            for c in t_caches:
+                c.free()
+            for c in d_caches:
+                c.free()
+
+        for i in range(n):
+            reason = "length"
+            if eos_token_id is not None and eos_token_id in outputs[i]:
+                reason = "stop"
+            out.append(SpeculativeOutput(token_ids=outputs[i], finish_reason=reason, stats=stats[i]))
+        return out
+
+    def _forward_packed_all(self, ids: torch.Tensor, positions: torch.Tensor,
+                            cu: List[int], caches: List) -> torch.Tensor:
+        """多 seq 的 varlen 前向，返回全部 T 个位置的 logits（[T, vocab]）。
+
+        用 `forward_packed` 的同一套路径，但 `return_all_logits=True`：varlen 路
+        本来就算出了全 T 位置（验证步按位置逐个比对），直接对全 T 做 lm_head。
+        """
+        T = ids.shape[0]
+        return self.target.forward_packed(ids, positions, cu, caches,
+                                          list(range(T)), return_all_logits=True)

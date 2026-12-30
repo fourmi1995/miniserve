@@ -41,12 +41,38 @@ shared_blocks=...)` 把块表预填上、seq_len 跳到共享 token 数。
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import torch
 
 from ..config import ModelConfig
 from .block_allocator import BlockAllocator, BlockTable, blocks_for
+
+
+@dataclass
+class SwappedKV:
+    """O9-b：一条 seq 被 swap 到 CPU 的 KV 快照（按块平铺，含 int8 的 scale）。
+
+    `keys/values` 形状 [layers, n_blocks, block_size, n_kv_head, head_dim]（CPU）；
+    `k_scales/v_scales` 仅 int8 池有（[layers, n_blocks, block_size, n_kv_head]）。
+    """
+
+    seq_len: int
+    n_blocks: int
+    keys: Optional[torch.Tensor]
+    values: Optional[torch.Tensor]
+    k_scales: Optional[torch.Tensor] = None
+    v_scales: Optional[torch.Tensor] = None
+    is_int8: bool = False
+    registered: int = 0
+
+    def nbytes(self) -> int:
+        total = 0
+        for t in (self.keys, self.values, self.k_scales, self.v_scales):
+            if t is not None:
+                total += t.numel() * t.element_size()
+        return total
 
 
 class SequenceKVCache:
@@ -204,6 +230,59 @@ class SequenceKVCache:
 
     def get_seq_length(self) -> int:
         return self.seq_len
+
+    # ---- O9-b：swap（抢占时把 KV 挪到 CPU，回来时挪回）----
+    def swap_out(self):
+        """把本序列的全部 KV 拷到 CPU，释放物理块；返回 swap 数据对象。
+
+        语义：KV 数据完整保留在 CPU（`SwappedKV`），`seq_len` 记在里面；物理块
+        **全部归还**（allocator.release），这样别的 seq 可以继续跑。调用方负责把
+        返回对象挂到 seq 上（`Sequence.swapped_kv`），回来时调 `swap_in(data)`。
+        块表在 swap_out 之后为空（free 已 clear）。
+        """
+        pool = self.pool
+        blocks = self.block_table.as_list()
+        n = self.seq_len
+        if n <= 0:
+            return None
+        data = SwappedKV(
+            seq_len=n,
+            n_blocks=len(blocks),
+            keys=pool.keys[:, blocks].to("cpu", copy=True) if blocks else None,
+            values=pool.values[:, blocks].to("cpu", copy=True) if blocks else None,
+            k_scales=pool.k_scales[:, blocks].to("cpu", copy=True) if (pool.is_int8 and blocks) else None,
+            v_scales=pool.v_scales[:, blocks].to("cpu", copy=True) if (pool.is_int8 and blocks) else None,
+            is_int8=pool.is_int8,
+            registered=min(self.prefix_registered_blocks, len(blocks)),
+        )
+        # 释放物理块（引用计数 release；共享块的引用计数会正确地减 1）
+        self.free()
+        return data
+
+    def swap_in(self, data: "SwappedKV") -> None:
+        """把 `swap_out` 存到 CPU 的 KV 拷回本序列（重新申请块）。"""
+        pool = self.pool
+        bs = pool.block_size
+        need = blocks_for(data.seq_len, bs)
+        # 块表此时应为空（被 free 清过）；按需申请 need 个块
+        assert len(self.block_table) == 0, "swap_in 前块表应为空（swap_out 已释放）"
+        for _ in range(need):
+            self.block_table.append(pool.allocator.allocate())
+        blocks = self.block_table.as_list()
+        # 拷贝时只搬 need 个块：data 里存的是 swap_out 时刻的 n_blocks 个块
+        # （n_blocks 一般 == need；如果 seq 已被截断则只搬前 need 个）
+        m = min(need, data.n_blocks)
+        if m > 0:
+            src_blocks = slice(0, m)
+            dst_blocks = blocks[:m]
+            pool.keys[:, dst_blocks] = data.keys[:, src_blocks].to(pool.device)
+            pool.values[:, dst_blocks] = data.values[:, src_blocks].to(pool.device)
+            if data.is_int8:
+                pool.k_scales[:, dst_blocks] = data.k_scales[:, src_blocks].to(pool.device)
+                pool.v_scales[:, dst_blocks] = data.v_scales[:, src_blocks].to(pool.device)
+        self.seq_len = data.seq_len
+        # 重新登记前缀的游标（swap 前已登记的块数，可能被其他 seq 共享）
+        self.prefix_registered_blocks = min(data.registered, need)
 
     # ---- 回滚（投机解码的 draft KV 用）----
     def truncate(self, new_len: int) -> None:

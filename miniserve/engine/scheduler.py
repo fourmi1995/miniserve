@@ -93,10 +93,27 @@ class Scheduler:
         return extra <= self.num_free_blocks
 
     # ---- 抢占 ----
+    def _can_swap(self, seq: Sequence) -> bool:
+        """O9-b：这条 seq 能否用 swap 式抢占（配置开启 + kv 实现了 swap_out）。"""
+        return (
+            bool(getattr(self.config, "enable_swap", False))
+            and seq.kv is not None
+            and hasattr(seq.kv, "swap_out")
+            and getattr(seq.kv, "seq_len", 0) > 0
+        )
+
     def _preempt(self, seq: Sequence, out: List[Sequence]) -> None:
-        """recompute 式抢占：释放块、进度归零、退回 waiting 队首。"""
+        """抢占：优先 swap（KV 挪 CPU、进度保留），否则 recompute（丢 KV 重算）。"""
         if seq in self.running:
             self.running.remove(seq)
+        if self._can_swap(seq):
+            data = seq.kv.swap_out()
+            if data is not None:
+                seq.reset_for_swap(data)
+                self.waiting.appendleft(seq)
+                self.num_preemptions += 1
+                out.append(seq)
+                return
         if seq.kv is not None:
             seq.kv.free()
         seq.reset_for_recompute()
@@ -151,6 +168,16 @@ class Scheduler:
             n = min(n, budget)
             if not self._fits(seq, seq.num_computed_tokens + n):
                 break
+            # O9-b：swapped seq 回来时先 swap_in（申请块、从 CPU 拷回 KV），
+            # 它保留着被抢占前的 num_computed_tokens，直接接着算
+            if seq.swapped_kv is not None:
+                if len(seq.kv.block_table) > 0:
+                    # 理论上不应发生（swap_out 已释放）；保护性清掉避免重复占块
+                    seq.kv.free()
+                seq.kv.swap_in(seq.swapped_kv)
+                seq.swapped_kv = None
+                # swap_in 之后块数可能变了（按 seq_len 重新申请），
+                # 重新检查一次是否真的放得下（swap_in 已分配完，直接继续）
             self.waiting.popleft()
             self.running.append(seq)
             step.seqs.append(seq)

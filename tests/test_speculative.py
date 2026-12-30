@@ -221,3 +221,52 @@ def test_pending_concat_multi_round_with_perturbed_draft(tiny_model_dir):
     assert 0.0 <= st.acceptance_rate <= 1.0
     assert st.num_iterations >= 3
     assert tp.allocator.num_allocated == 0 and dp.allocator.num_allocated == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. O9-c：多请求投机（batch 化 verify）—— 逐请求与 target 贪心逐位一致
+# ---------------------------------------------------------------------------
+def test_speculative_batch_matches_single_and_target(tiny_model_dir):
+    """多请求并行投机：每个请求的输出与「单请求目标贪心」逐位一致。
+
+    覆盖：不同 prompt 长度（验证步 q_len 不同）、不同 max_new_tokens 截断、
+    draft 被扰动（部分接受/拒绝路径）、返回顺序与输入顺序一致、块全归还。
+    """
+    mc, w, target = _make_models(tiny_model_dir)
+    g = torch.Generator().manual_seed(77)
+    w2 = {k: (v + 0.06 * torch.randn(v.shape, generator=g).to(v.dtype)) for k, v in w.items()}
+    draft = Qwen2ForCausalLM(mc, w2, device=torch.device("cpu"))
+    tp, dp = _pools(mc)
+    dec = SpeculativeDecoder(target, draft, tp, dp, num_speculative_tokens=4)
+
+    torch.manual_seed(21)
+    prompts = [
+        torch.randint(1, 256, (5,), dtype=torch.long).tolist(),
+        torch.randint(1, 256, (9,), dtype=torch.long).tolist(),
+        torch.randint(1, 256, (3,), dtype=torch.long).tolist(),
+        torch.randint(1, 256, (12,), dtype=torch.long).tolist(),
+    ]
+    refs = [_target_greedy(target, p, 12) for p in prompts]
+
+    got = dec.generate_batch(prompts, max_new_tokens=12)
+    assert len(got) == len(prompts)
+    for i, (o, ref) in enumerate(zip(got, refs)):
+        assert o.token_ids == ref, f"seq {i}: got={o.token_ids}\nref={ref}"
+        assert o.stats is not None and o.stats.num_iterations >= 1
+    assert tp.allocator.num_allocated == 0 and dp.allocator.num_allocated == 0
+
+
+def test_speculative_batch_equals_sequential_single(tiny_model_dir):
+    """多请求投机 == 逐个 `generate`（同一份 weights，同 prompt 下两者输出一致）。"""
+    mc, w, target = _make_models(tiny_model_dir)
+    draft = Qwen2ForCausalLM(mc, w, device=torch.device("cpu"))
+    tp, dp = _pools(mc)
+    dec = SpeculativeDecoder(target, draft, tp, dp, num_speculative_tokens=3)
+
+    torch.manual_seed(23)
+    prompts = [torch.randint(1, 256, (6,), dtype=torch.long).tolist(),
+               torch.randint(1, 256, (4,), dtype=torch.long).tolist()]
+    single = [dec.generate(p, max_new_tokens=10).token_ids for p in prompts]
+    batch = [o.token_ids for o in dec.generate_batch(prompts, max_new_tokens=10)]
+    assert batch == single
+    assert tp.allocator.num_allocated == 0 and dp.allocator.num_allocated == 0

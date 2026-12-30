@@ -341,3 +341,130 @@ def test_build_varlen_tiles_layout():
     assert qlen2.tolist() == [5, 64, 64, 64, 7, 1, 0, 0]
     assert seq2.tolist() == [0, 2, 2, 2, 2, 3, 0, 0]
     assert ops.varlen_tile_capacity(4, 205, 64) == 4 + (205 + 63) // 64
+
+
+# ---------------------------------------------------------------------------
+# O9：block_size / head_dim 不是 2 的幂也要走 Triton（补到 2 次幂 + mask）
+# ---------------------------------------------------------------------------
+
+
+def test_next_pow2_helper():
+    assert ops._next_pow2(1) == 1
+    assert ops._next_pow2(16) == 16
+    assert ops._next_pow2(17) == 32
+    assert ops._next_pow2(48) == 64
+    assert ops._next_pow2(80) == 128
+
+
+def test_paged_flash_decode_non_pow2_matches_torch():
+    """O9：head_dim / block_size 非 2 次幂（80 / 12）时 decode kernel 与回退一致。"""
+    torch.manual_seed(11)
+    n_kv, n_rep, hd, bs = 2, 3, 80, 12
+    n_head = n_kv * n_rep
+    seq_lens = [1, 7, 12, 13, 40, 77]
+    n_seq = len(seq_lens)
+    max_blocks = max(math.ceil(l / bs) for l in seq_lens)
+    num_blocks = sum(math.ceil(l / bs) for l in seq_lens)
+
+    k_cache = _rand(num_blocks, bs, n_kv, hd, scale=1.0)
+    v_cache = _rand(num_blocks, bs, n_kv, hd, scale=1.0)
+    block_tables = torch.zeros((n_seq, max_blocks), dtype=torch.int32, device=DEV)
+    nxt = 0
+    for i, l in enumerate(seq_lens):
+        for j in range(math.ceil(l / bs)):
+            block_tables[i, j] = nxt
+            nxt += 1
+    q = _rand(n_seq, n_head, hd, scale=1.0)
+    sl = torch.tensor(seq_lens, dtype=torch.int32, device=DEV)
+    scale = 1.0 / math.sqrt(hd)
+
+    got = ops.paged_flash_decode(
+        q, k_cache, v_cache, block_tables, sl,
+        n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=True,
+    )
+    ref = ops.paged_flash_decode(
+        q, k_cache, v_cache, block_tables, sl,
+        n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=False,
+    )
+    assert torch.allclose(got.float(), ref.float(), atol=3e-3, rtol=3e-3)
+
+
+def test_paged_flash_decode_non_pow2_int8_matches_torch():
+    """O9：非 2 次幂 + int8 KV（scale 的 mask 也要对）。"""
+    torch.manual_seed(12)
+    n_kv, n_rep, hd, bs = 2, 2, 48, 20
+    n_head = n_kv * n_rep
+    seq_lens = [3, 20, 41]
+    n_seq = len(seq_lens)
+    max_blocks = max(math.ceil(l / bs) for l in seq_lens)
+    num_blocks = sum(math.ceil(l / bs) for l in seq_lens)
+
+    k_fp = _rand(num_blocks, bs, n_kv, hd, scale=2.0)
+    v_fp = _rand(num_blocks, bs, n_kv, hd, scale=2.0)
+    k_scale = k_fp.abs().amax(dim=-1, keepdim=True) / 127.0
+    v_scale = v_fp.abs().amax(dim=-1, keepdim=True) / 127.0
+    k_q = torch.round(k_fp / k_scale.clamp(min=1e-8)).clamp(-127, 127).to(torch.int8)
+    v_q = torch.round(v_fp / v_scale.clamp(min=1e-8)).clamp(-127, 127).to(torch.int8)
+    k_s = k_scale.squeeze(-1).to(torch.float16)
+    v_s = v_scale.squeeze(-1).to(torch.float16)
+
+    block_tables = torch.zeros((n_seq, max_blocks), dtype=torch.int32, device=DEV)
+    nxt = 0
+    for i, l in enumerate(seq_lens):
+        for j in range(math.ceil(l / bs)):
+            block_tables[i, j] = nxt
+            nxt += 1
+    q = _rand(n_seq, n_head, hd, scale=1.0)
+    sl = torch.tensor(seq_lens, dtype=torch.int32, device=DEV)
+    scale = 1.0 / math.sqrt(hd)
+
+    got = ops.paged_flash_decode(
+        q, k_q, v_q, block_tables, sl,
+        n_rep=n_rep, block_size=bs, sm_scale=scale,
+        k_scales=k_s, v_scales=v_s, use_triton=True,
+    )
+    ref = ops.paged_flash_decode(
+        q, k_q, v_q, block_tables, sl,
+        n_rep=n_rep, block_size=bs, sm_scale=scale,
+        k_scales=k_s, v_scales=v_s, use_triton=False,
+    )
+    assert torch.allclose(got.float(), ref.float(), atol=5e-3, rtol=5e-3)
+
+
+def test_paged_varlen_attn_non_pow2_matches_torch():
+    """O9：varlen（逐 token 与 tiled 两条）在 head_dim=80 / block_size=12 下与回退一致。"""
+    torch.manual_seed(13)
+    n_kv, n_rep, hd, bs = 2, 3, 80, 12
+    scale = 1.0 / math.sqrt(hd)
+    pre_lens = [0, 30]
+    q_lens = [130, 10]
+    q, k_cache, v_cache, block_tables, sl, cu, pos_t = _make_varlen_case(
+        pre_lens, q_lens, n_kv, n_rep, hd, bs, seed=14
+    )
+    ref = ops.paged_varlen_attn(
+        q, k_cache, v_cache, block_tables, sl, cu, pos_t,
+        n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=False,
+    )
+    for bq in (1, 64):
+        got = ops.paged_varlen_attn(
+            q, k_cache, v_cache, block_tables, sl, cu, pos_t,
+            n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=True, block_q=bq,
+        )
+        assert torch.allclose(got.float(), ref.float(), atol=3e-3, rtol=3e-3), f"block_q={bq}"
+
+
+def test_apply_rope_non_pow2_head_dim_matches_torch():
+    """O9：head_dim 非 2 次幂（80）时 RoPE kernel 与回退一致。"""
+    t, n_head, n_kv, hd = 23, 4, 2, 80
+    q = _rand(t, n_head, hd, scale=2.0)
+    k = _rand(t, n_kv, hd, scale=2.0)
+    pos = torch.arange(t, device=DEV, dtype=torch.float32)
+    inv = 1.0 / (1e6 ** (torch.arange(0, hd, 2, device=DEV, dtype=torch.float32) / hd))
+    freqs = pos[:, None] * inv[None, :]
+    emb = torch.cat((freqs, freqs), dim=-1)
+    cos = emb.cos().to(torch.float16).unsqueeze(1)
+    sin = emb.sin().to(torch.float16).unsqueeze(1)
+    got_q, got_k = ops.apply_rope(q, k, cos, sin, use_triton=True)
+    ref_q, ref_k = ops.apply_rope(q, k, cos, sin, use_triton=False)
+    assert torch.allclose(got_q.float(), ref_q.float(), atol=2e-3, rtol=2e-3)
+    assert torch.allclose(got_k.float(), ref_k.float(), atol=2e-3, rtol=2e-3)

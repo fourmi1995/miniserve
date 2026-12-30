@@ -431,6 +431,138 @@ def test_preemption_keeps_correctness(tiny_model_dir):
     assert outs == refs
 
 
+def test_swap_preemption_keeps_correctness(tiny_model_dir):
+    """O9-b：enable_swap=True 时抢占走 swap（KV 挪 CPU、进度保留），结果仍与 HF 一致。"""
+    from transformers import AutoModelForCausalLM
+
+    hf = AutoModelForCausalLM.from_pretrained(str(tiny_model_dir)).eval()
+    torch.manual_seed(33)
+    prompts = [torch.randint(1, 256, (1, n), dtype=torch.long)[0].tolist() for n in (5, 6, 4)]
+
+    refs = []
+    with torch.no_grad():
+        for p in prompts:
+            ids = torch.tensor([p])
+            refs.append(hf.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
+                                    max_new_tokens=8, do_sample=False, use_cache=True,
+                                    repetition_penalty=1.0, pad_token_id=0)[0, len(p):].tolist())
+
+    cfg = _cfg(tiny_model_dir, max_num_batched_tokens=256, max_num_sequences=8,
+               enable_chunked_prefill=False)
+    cfg.cache.block_size = 4
+    cfg.cache.num_gpu_blocks = 8
+    cfg.scheduler.enable_swap = True
+    engine = LLMEngine.from_weights(cfg, _weights(tiny_model_dir))
+    outs = [o.token_ids for o in engine.generate(prompts, max_new_tokens=8)]
+    assert engine.scheduler.num_preemptions >= 1, "这个测试应该触发抢占"
+    assert outs == refs
+
+
+def test_swap_out_swap_in_roundtrip(tiny_model_dir):
+    """O9-b：SequenceKVCache.swap_out → swap_in 后 KV 与不 swap 的原副本逐位一致。
+
+    直接对池做：prefill 一段 → 拷贝 logits 参考 → swap_out（块归还）→ swap_in（重新申请块）
+    → 再 decode 一个 token 的 logits 必须与不 swap 的路径一致。
+    """
+    from miniserve.cache import PagedKVCache
+    from miniserve.cache.kv_cache import SwappedKV
+
+    mc = ModelConfig.from_pretrained(str(tiny_model_dir))
+    ms = Qwen2ForCausalLM(mc, _weights(tiny_model_dir), device=torch.device("cpu"))
+    torch.manual_seed(41)
+    ids = torch.randint(1, 256, (1, 13), dtype=torch.long)
+    tok = torch.randint(1, 256, (1, 1), dtype=torch.long)
+
+    pool = PagedKVCache(mc.num_hidden_layers, mc, num_blocks=32, block_size=4,
+                        dtype=torch.float32, device=torch.device("cpu"))
+    s_ref = pool.allocate_sequence()
+    s_swap = pool.allocate_sequence()
+    with torch.no_grad():
+        ms.forward(ids, cache=s_ref, is_prefill=True)
+        ms.forward(ids, cache=s_swap, is_prefill=True)
+        ref_logits = ms.forward(tok, cache=s_ref, is_prefill=False, past_len=13)[:, -1].clone()
+
+        # 两次 allocate 占的块不同，但 swap 只是数据搬运，不代表块号变化
+        data = s_swap.swap_out()
+        assert isinstance(data, SwappedKV)
+        assert len(s_swap.block_table) == 0, "swap_out 应释放物理块"
+        assert data.seq_len == 13 and data.n_blocks == 4
+        assert data.nbytes() > 0
+        # 中间可能有别的 seq 把这些块拿走（这里模拟：别的 seq 占块并写脏数据）
+        other = pool.allocate_sequence()
+        with torch.no_grad():
+            ms.forward(torch.randint(1, 256, (1, 4), dtype=torch.long),
+                       cache=other, is_prefill=True)
+        # 现在 swap_in：重新申请块并拷回
+        s_swap.swap_in(data)
+        assert s_swap.get_seq_length() == 13
+        got_logits = ms.forward(tok, cache=s_swap, is_prefill=False, past_len=13)[:, -1]
+
+    assert torch.allclose(ref_logits, got_logits, atol=1e-5), \
+        f"swap_in 后 logits 不一致 max_diff={(ref_logits - got_logits).abs().max().item()}"
+    s_ref.free()
+    s_swap.free()
+    other.free()
+
+
+def test_scheduler_swap_preempt_keeps_progress():
+    """O9-b：enable_swap 时抢占走 swap 路径 —— num_computed_tokens 保留、swapped_kv 非 None。"""
+    from miniserve.cache import PagedKVCache
+
+    mc = ModelConfig(num_hidden_layers=1, hidden_size=32, intermediate_size=64,
+                     num_attention_heads=2, num_key_value_heads=2, vocab_size=64,
+                     max_position_embeddings=128)
+    pool = PagedKVCache(1, mc, num_blocks=4, block_size=4,
+                        dtype=torch.float32, device=torch.device("cpu"))
+
+    cfg = SchedulerConfig(max_num_batched_tokens=1024, max_num_sequences=8,
+                          enable_chunked_prefill=False, enable_swap=True)
+    sch = Scheduler(cfg, pool)
+
+    # 两条 seq，各 1 块；块池只有 4 块。每条要 decode 到第 2 块时必然触发抢占。
+    seqs = []
+    for sid in range(2):
+        s = Sequence(seq_id=sid, prompt_ids=[1, 2, 3, 4], max_new_tokens=16)
+        s.kv = pool.allocate_sequence()
+        s.kv.block_table.append(pool.allocator.allocate())
+        s.kv.seq_len = 4
+        s.num_computed_tokens = 4
+        s.append_output(5)
+        sch.running.append(s)
+        seqs.append(s)
+
+    swapped = False
+    for _ in range(20):
+        step = sch.schedule()
+        for s, n in zip(step.seqs, step.num_new_tokens):
+            s.num_computed_tokens += n
+            # 模拟 SequenceKVCache.write 按需申请块
+            need = (s.num_computed_tokens + 3) // 4
+            while len(s.kv.block_table) < need:
+                s.kv.block_table.append(pool.allocator.allocate())
+            s.kv.seq_len = s.num_computed_tokens
+            if s.num_computed_tokens >= s.num_tokens:
+                s.append_output(5)
+        for p in step.preempted:
+            if p.swapped_kv is not None:
+                swapped = True
+                assert p.num_computed_tokens > 0, "swap 抢占应保留进度"
+                assert len(p.kv.block_table) == 0
+        if swapped:
+            break
+    assert swapped, "enable_swap=True 时抢占应走 swap 路径"
+    assert sch.num_preemptions >= 1
+
+    # 再跑一轮：swapped seq 若被重新收进 running，kv 应已 swap_in（块表非空、
+    # num_computed_tokens 保留）；若仍在 waiting，则不应占着块。
+    sch.schedule()
+    for s in sch.running:
+        if s.kv is not None:
+            assert len(s.kv.block_table) > 0 or s.kv.seq_len == 0
+    for p in sch.waiting:
+        assert p.swapped_kv is None or len(p.kv.block_table) == 0
+
+
 # ---------------------------------------------------------------------------
 # 5. 吞吐：并发 vs 串行
 # ---------------------------------------------------------------------------
