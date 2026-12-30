@@ -402,6 +402,8 @@ class Qwen2ForCausalLM:
         pre_lens = [c.seq_len for c in caches]
         q_lens = [cu_seqlens[i + 1] - cu_seqlens[i] for i in range(n_seq)]
         seq_ends = [pre_lens[i] + q_lens[i] for i in range(n_seq)]
+        # 只有 static_varlen 路径会带预建的 token→seq 索引；eager 路径为 None
+        sidx_t = None
 
         if static_decode is not None:
             # 静态 buffer 路径（CUDA Graph）：块表、长度、写入位置全部来自 runner
