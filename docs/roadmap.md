@@ -18,6 +18,7 @@
 | w4a16（RTN），开图，b8 | 41.17 | 5.22 | 1231.6 | 1982 | 37.35（+23.7%） | 显存 −48% |
 | w4a16（GPTQ），开图，b8 | **36.72** | **5.15** | **1271.5** | 1982 | **30.64（+1.47%）** | 贪心一致 142/256 token |
 | w4a16 + KV int8，b8 | 44.93 | 6.08 | 1069.3 | 1871 | 不变 | KV 池 224→113.8 MB（−49%） |
+| **w4a16 + lm_head int8**，b8 | 38.5 | **5.29** | **1233.0** | **1749.9** | 37.23 | **O2 新增**：peak −231 MB（−11.7%），TPOT −0.30 ms，ppl −0.11（vs RTN 37.35） |
 | prefix cache（512 前缀 + 8 后缀） | **30.92**（关 91.89） | — | — | — | — | 输出逐字节一致，2.97× |
 | 投机解码 γ=4，16 token | — | — | — | — | — | eager 0.691s / 开图 0.213s / 投机 0.347s（vs 开图 **0.615**，α 0.597，4/4 一致） |
 | 投机解码 γ=4，64 token | — | — | — | — | — | eager 2.347s / 开图 0.505s / 投机 0.681s（vs 开图 **0.742**，α 0.653，4/4 一致） |
@@ -50,7 +51,7 @@
 - **涉及文件**：`miniserve/engine/speculative.py`、`miniserve/engine/cuda_graph.py`
   （VerifyGraphRunner 需支持 q_len=γ、γ+1 两种长度）。
 
-### O2 · 量化 `embed_tokens` / `lm_head`（P1）
+### O2 · 量化 `embed_tokens` / `lm_head`（P1）—— **lm_head 部分已完成（`lm_head_int8`），embed_tokens 未做**
 
 - **问题**：w4a16 后权重峰值 1982 MB，其中线性层已量化，但 `embed_tokens` 和 `lm_head`
   仍是 fp16（各 152064×1536×2B，合计约 890 MB，占剩余权重近一半）。
@@ -63,6 +64,10 @@
   不劣化（ppl +1.47% 基准上再 +≤1%）。
 - **涉及文件**：`miniserve/model/qwen2.py`（`_linear` 取 lm_head 的量化分支）、
   `miniserve/model/quant_loader.py`、`scripts/gptq_calibrate.py`。
+- **结果（3080Ti，2026-12-30，见 §2.7）**：`lm_head` int8 per-row 已落地并实测：
+  peak 1981.1 → **1749.9 MB（−231 MB）**、TPOT 5.59 → **5.29 ms**、吞吐 1184.7 → **1233.0**；
+  ppl 37.347 → 37.234（不劣化）。**embed_tokens 仍未量化**（`embed_tokens` 是查表，
+  量化它需要 int8 表 + 解码时反量化，收益 ~233 MB，留作下一步）。
 
 ### O3 · GPTQ 校准集与 ppl 评测语料太短（P2）
 
@@ -92,6 +97,9 @@
   `tests/test_cuda_graph.py` 与投机 CPU 测试全绿。
 - **涉及文件**：`miniserve/engine/cuda_graph.py`、`miniserve/engine/engine.py`、
   `miniserve/model/qwen2.py`。
+- **结果（GPU 实测，见 §2.7）**：**已完成 1、2 两点** —— 分桶捕获（1/3/7/15/…/max_batch）
+  生效，replay 支持任意 batch（pad 到桶大小）；`max_blocks` 上限夹到池的实际块数。
+  **第 3 点混合 step 图化未做**（仍走 eager）。GPU pytest 62 passed。
 
 ### O5 · 非 greedy 采样批量化（P2）
 
@@ -102,6 +110,9 @@
 - **预期结果**：temperature>0 时 TPOT 与 greedy 接近（当前会退化回几十 ms 量级）。
 - **验证口径**：`bench_engine.py` 加 `--temperature 0.8 --top-p 0.9` 档，TPOT 不劣于 greedy
   的 1.5×；采样分布单测（固定 seed 与参考实现一致）。
+- **结果（GPU 实测，见 §2.7）**：**已完成** —— `batch_sampling_probs` / `batch_sample`
+  整批采样，engine.step() 一次采样一次 `.tolist()`；与逐条参考实现 max prob diff = 0.0。
+  `--temperature` 档的 bench_engine 数据尚未补（留待后续）。
 
 ### O6 · prefix cache：并发/HTTP 读数 + 驱逐策略（P3）
 
@@ -256,18 +267,74 @@
   draft 前向 + 1 次 target 验证 + 1 次 target 纠正 token 前向，总 GPU 时间仍高于 target
   自己逐 token 走图。**下一步见 O1**。
 
+### 2.7 O2 / O4 / O5（lm_head int8 + CUDA Graph 分桶 + 批量采样）
+
+**O2 · `lm_head` int8 per-row**
+
+- **问题**：w4a16 后 peak 1981 MB，`lm_head`（152064×1536 fp16 = 467 MB）还没量化；
+  decode 每 step 读它一遍是权重带宽的一大块。
+- **改进**：
+  - `miniserve/quant/kernel.py` 新增 `w8a16_linear`（int8 per-row scale 的 Triton kernel
+    + torch 回退）；`qwen2.py` 的 `_linear` 对 `name == "lm_head"` 走它；
+    `quantized` 里用键 `lm_head_int8` 存 `(w8 int8, scale fp16)`；
+  - 两个量化脚本加 `--lm-head-int8`（RTN / GPTQ 共用同一口径：`s = rowmax/127`，
+    四舍五入到 [-127, 127]）；`quant_loader` 解析 `w4a16.lm_head_int8.{w8,scales}`。
+- **结果（3080Ti，b8，32 token，开图）**：
+
+  | 配置 | ppl | TTFT | TPOT | 吞吐 | peak |
+  |---|---|---|---|---|---|
+  | w4a16 RTN（lm_head fp16） | 37.3472 | 37.4 | 5.59 | 1184.7 | 1981.1 |
+  | w4a16 RTN + lm_head int8 | **37.234** | 38.5 | **5.29** | **1233.0** | **1749.9** |
+
+  peak −231 MB（−11.7%）、TPOT −0.30 ms（5.6%）、吞吐 +4.1%；贪心输出与 fp16 一致
+  34/256 token（RTN 是 40/256，lm8 vs rtn 159/256 —— 基本持平，属量化噪声）。
+- **踩坑（kernel tile）**：首版 kernel `BM=16/BN=32/BK=32/stages=2` 在 lm_head decode
+  （m=1, n=152064, k=1536）0.87 ms vs fp16 cuBLAS 0.55 ms（**慢 1.59×**）→ 改
+  **BN=64/BK=128/stages=3** 后 **0.28 ms（0.52×，快 1.9×）**；同一 kernel m=8/32 也
+  0.29/0.31 ms；与 torch 回退 maxdiff 0.0078，CUDA Graph 可捕获（diff 0.0）。
+  教训同 w4a16：小 tile 铺不满 SM + 小 BK 流水线不够，int8 权重本身只有 fp16 一半字节，
+  tile 不调大反而打不过 cuBLAS。
+- **未做**：`embed_tokens` 量化（~233 MB）留作下一步。
+
+**O4 · CUDA Graph 分桶 + max_blocks**
+
+- **问题**：`CudaGraphRunner` 原来按 batch 1..max_batch 线性捕获；`replay` 要求 batch 精确
+  匹配；`max_blocks` 没夹到池的实际块数。
+- **改进**：`buckets = 1,3,7,15,…,max_batch`（2^k−1），`_pick_bucket(n)` 取最小 ≥n 的桶；
+  replay 时 bucket−n 行用第 0 条 seq 的 cache 占位（同地址写覆盖无害），只返回前 n 行；
+  pinned host 的 `input_ids/positions` 按 `[:n]` 写入再补 pad 行。
+- **结果**：GPU pytest **62 passed, 1 deselected**；bench_speculative 回归 γ=4 16 token：
+  spec 0.3773 s、vs 图 0.612、4/4（无回退，噪声内）。**混合 prefill/decode step 图化未做**。
+- **踩坑**：
+  - **分桶后 `g.input_ids_h.copy_(torch.tensor(input_ids))` 长度不匹配**
+    → `RuntimeError: The size of tensor a (7) must match the size of tensor b (5) at
+    non-singleton dimension 0`（`test_engine_cuda_graph_greedy_matches_eager` 与 w4a16 版
+    双失败）：pinned buffer 是 bucket（7）长度，输入只有 n（5）个 → 改成 `[:n]` 切片
+    再补 pad 行；
+  - 模块 docstring 里「N = 1..max_batch 各一张」的旧描述要一起改。
+
+**O5 · 非 greedy 采样批量化**
+
+- **问题**：temperature/top-p 走逐条 `apply_sampling().item()`，N 条就是 N 次 GPU→CPU 同步。
+- **改进**：`sampling.batch_sampling_probs`（逐行等价 apply_sampling 的
+  temperature → top-k → top-p mask；greedy 行置 `-inf` + argmax 0 → one-hot）+
+  `batch_sample`；`engine.step()` 一次 `index_select` + 一次采样 + 一次 `.tolist()`。
+- **结果**：GPU 上 5 组参数（greedy / T=0.7 / T=1.0+top_k=20 / T=0.8+top_p=0.9 /
+  T=0.5+top_k=10+top_p=0.8）与逐条参考概率 **max diff = 0.0**；本地 pytest 50 passed。
+- **未做**：`bench_engine.py --temperature` 档的端到端 TPOT 数据。
+
 ---
 
 ## 3. 后续安排（建议顺序与验收门槛）
 
-| 顺序 | 项 | 预期收益 | 验收门槛 |
-|---|---|---|---|
-| 1 | O1 投机消掉纠正 token 单步 / draft 更小 | vs 开图基线 ≥ 1.0 | `exact_match 4/4` + `speedup_vs_graph ≥ 1` |
-| 2 | O2 量化 embed / lm_head | 权重 −0.5~0.9 GB | ppl 退化 ≤ 1%，TPOT 不回退 |
-| 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
-| 4 | O5 采样批量化 | 非 greedy TPOT 接近 greedy | temperature 档 TPOT ≤ 1.5× greedy |
-| 5 | O3 GPTQ 校准集 / ppl 语料 | 数字更可信 | 结果落盘 + 文档同步 |
-| 6 | O6~O9 | 按需 | — |
+| 顺序 | 项 | 状态 | 预期收益 | 验收门槛 |
+|---|---|---|---|---|
+| 1 | O1 投机消掉纠正 token 单步 / draft 更小 | **未做** | vs 开图基线 ≥ 1.0 | `exact_match 4/4` + `speedup_vs_graph ≥ 1` |
+| 2 | O2 量化 embed / lm_head | **lm_head 完成**（§2.7），embed 未做 | 权重再 −0.23 GB（已达成） | ppl 退化 ≤ 1%，TPOT 不回退 |
+| 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **分桶/上限完成**，混合 step 未做 | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
+| 4 | O5 采样批量化 | **完成**（缺 bench 的 temperature 档数据） | 非 greedy TPOT 接近 greedy | temperature 档 TPOT ≤ 1.5× greedy |
+| 5 | O3 GPTQ 校准集 / ppl 语料 | 未做 | 数字更可信 | 结果落盘 + 文档同步 |
+| 6 | O6~O9 | 未做 | 按需 | — |
 
 **每项完成后的固定流水线**：
 本地 `pytest tests/ -q`（50 passed / 13 skipped，`test_concurrent_throughput_beats_serial`
@@ -287,6 +354,10 @@ python benchmarks/bench_quant.py --model /root/models/Qwen2.5-1.5B-Instruct
 python benchmarks/bench_quant.py --model /root/models/Qwen2.5-1.5B-Instruct --kv-dtype int8
 # GPTQ 校准（409s）
 python scripts/gptq_calibrate.py --model /root/models/Qwen2.5-1.5B-Instruct
+# O2：lm_head int8 量化目录 + 基准（w4a16 tag 指向该目录）
+python scripts/quantize_w4a16.py --model /root/models/Qwen2.5-1.5B-Instruct \
+  --out /root/models/Qwen2.5-1.5B-W4A16-LM8 --lm-head-int8
+python benchmarks/bench_quant.py --tag w4a16 --quant-dir /root/models/Qwen2.5-1.5B-W4A16-LM8
 # prefix cache / 引擎与 HTTP
 python benchmarks/bench_prefix_cache.py --model /root/models/Qwen2.5-1.5B-Instruct
 python benchmarks/bench_engine.py --model /root/models/Qwen2.5-1.5B-Instruct
