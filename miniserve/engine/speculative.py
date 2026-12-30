@@ -39,7 +39,7 @@ draft 仍需先吃掉 pending 才能继续猜（这一步挪到本轮开头，�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -78,6 +78,31 @@ class SpeculativeOutput:
     stats: Optional[SpeculativeStats] = None
 
 
+class _MultiTokenLogits:
+    """draft 的「q_len>1 一次前向」输出容器，接口伪装成 [vocab] tensor。
+
+    为什么需要这个：draft 猜 γ 个候选原来要 γ-1 次单 token 前向（每次读一遍 draft
+    权重）。改成「一次喂 q_len=γ 的 varlen 前向」后，各个位置的 logits 只能一次
+    全拿到（[γ, vocab]），但调用方是逐位「要一个 [vocab] 向量」地 argmax：
+      - `_tok_argmax(i)` 只在需要时取第 i 行（缓存起来，避免重复切片）；
+      - `_row_logits()` 给「纠错后的下一轮 tl」用（需要整个 [vocab] 向量）。
+    """
+
+    __slots__ = ("_all", "_logits")
+
+    def __init__(self, all_logits: torch.Tensor):
+        self._all = all_logits              # [q_len, vocab]（可能是静态图 buffer 的视图）
+        self._logits = all_logits
+
+    def __getitem__(self, i: int) -> torch.Tensor:
+        return self._logits[i]
+
+    @property
+    def shape(self):
+        return self._logits.shape
+
+    def argmax_at(self, i: int) -> int:
+        return _greedy_argmax(self._logits[i])
 def _greedy_argmax(logits: torch.Tensor) -> int:
     """贪心 argmax，**在 fp32 上做** —— fp16 真平局（两个 logits 完全相等）时
     CUDA 的 fp16 argmax reduction tie-break 不确定，fp32 下 torch 保证返回第一个
@@ -150,12 +175,48 @@ class SpeculativeDecoder:
                     except Exception as exc:  # noqa: BLE001
                         print(f"[speculative] verify 图 q_len={q_len} 初始化失败，退回 eager: {exc!r}")
 
+                # O1 第三条：draft 的「已知 token 一次前向算多位置」（q_len>1 的 varlen 路）。
+                # 注意：draft 的**候选猜测**是自回归的、没法一次出 γ 个（见 roadmap O1 注
+                # 的收敛性实验：不动点迭代不收敛）—— 能用 q_len>1 的是「已确认 token 的
+                # 补算」（全接受时 draft 漏掉的最后一个候选）。
+                self.draft_multi = {}
+                d_max_blocks = min(getattr(draft_pool, "num_blocks", 256), 256)
+                for q_len in range(1, self.gamma + 1):
+                    try:
+                        self.draft_multi[q_len] = VerifyGraphRunner(
+                            draft_model, draft_pool, q_len=q_len, max_blocks=d_max_blocks
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[speculative] draft 多 token 图 q_len={q_len} 初始化失败，退回单步: {exc!r}")
+
     def _tok(self, ids: List[int]) -> torch.Tensor:
         return torch.tensor([ids], dtype=torch.long, device=self.device)
 
     def _draft_step(self, tok: int, pos: int, cache) -> torch.Tensor:
         """draft 对单个 token 做一次前向，返回 [vocab] 的 next-token logits。"""
         return self._single_step(self.draft, self.draft_runner, tok, pos, cache)
+
+    def _draft_multi_step(self, toks: List[int], pos0: int, cache) -> _MultiTokenLogits:
+        """draft 一次前向算 q_len=len(toks) 个连续位置的 logits（O1 第三条路）。
+
+        - 有 q_len 对应的图（`draft_multi[q_len]`，GPU 上）→ 图内 varlen 路，
+          一次 launch 拿 q_len 行 logits（省掉 γ-1 次单步图 replay + 读权重）；
+        - 图不可用（CPU / 没有 Triton / 无对应长度）→ eager `forward(is_prefill=True,
+          past_len=pos0)`（也是 varlen 路，依赖 paged_varlen_attn 的 causal 掩码）。
+
+        与 `_draft_step` 的契约一致：调用前 `cache.seq_len == pos0`，调用后
+        `cache.seq_len == pos0 + q_len`（KV 写入 pos0..pos0+q_len-1）。
+        """
+        q_len = len(toks)
+        runner = getattr(self, "draft_multi", {}).get(q_len) if q_len > 0 else None
+        if runner is not None:
+            out = runner.replay(toks, pos0, cache)
+            # replay 返回静态 buffer 的视图：clone 一份免得被下一次 replay 覆写
+            return _MultiTokenLogits(out.clone())
+        device = self.device
+        ids = torch.tensor([toks], dtype=torch.long, device=device)
+        out = self.draft.forward(ids, cache=cache, is_prefill=True, past_len=pos0)[0]
+        return _MultiTokenLogits(out)
 
     @staticmethod
     def _single_step(model, runner, tok: int, pos: int, cache) -> torch.Tensor:
@@ -268,9 +329,15 @@ class SpeculativeDecoder:
                     t_cache.truncate(confirmed)
                 if d_cache.seq_len > confirmed:
                     d_cache.truncate(confirmed)
-                # draft 可能比 target 少算（全接受时它没算最后一个候选）
-                for pos in range(d_cache.seq_len, confirmed):
-                    self._draft_step(proposals[pos - first_pos], pos, d_cache)
+                # draft 可能比 target 少算（全接受时它没算最后一个候选）——
+                # O1：这段是「已确认 token」的补算，可以一次 q_len>1 的前向算完
+                # （多位置 + 因果掩码在 varlen 路里天然支持；位置是串行的另一种）
+                if d_cache.seq_len < confirmed:
+                    start = d_cache.seq_len
+                    gap = confirmed - start
+                    toks = [proposals[min(p - first_pos, gamma - 1)]
+                            for p in range(start, confirmed)]
+                    self._draft_multi_step(toks, start, d_cache)
                     stats.num_draft_forwards += 1
 
                 # 纠正/奖励 token 不做单 token 前向：留给下一轮拼进验证输入
