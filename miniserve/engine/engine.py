@@ -21,7 +21,7 @@ import torch
 from ..cache import PagedKVCache
 from ..config import EngineConfig
 from ..model.qwen2 import KVCacheProtocol, Qwen2ForCausalLM
-from ..sampling import SamplingParams, apply_sampling
+from ..sampling import SamplingParams
 from .outputs import GenerationOutput, StepResult
 from .scheduler import Scheduler, ScheduledStep
 from .sequence import Sequence, SequenceStatus

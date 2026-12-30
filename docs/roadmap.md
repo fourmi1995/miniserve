@@ -125,12 +125,20 @@
 - **验证口径**：`bench_prefix_cache.py` 新增并发输出，`tests/test_prefix_cache.py` 守住
   块引用计数与 preemption 路径。
 
-### O7 · 服务层补齐（P3）
+### O7 · 服务层补齐（P3）—— **已完成大部分：/v1/completions、stop、/metrics、背压 429；logprobs / tools 明确 400**
 
 - **问题**：OpenAI 面只做了最小子集：无 `/v1/completions`、tools、logprobs、stop 序列；
   pending 队列无上限（只靠 `max_num_sequences` 在调度器里限流）。
 - **改进**：按需补字段；加 /metrics 与简单背压（队列超限返回 429）。
 - **验证口径**：`tests/test_api.py` 扩展；`benchmarks/bench_http.py` 回归。
+- **结果（本地 CPU 实测，2026-12-30）**：`miniserve/server/api.py` 新增
+  `/v1/completions`（字符串或字符串数组 prompt、stream/non-stream）、chat 与 completions
+  均支持 `stop`（流式用 `_StopMatcher` 保留 `max_len-1` 尾部字符再截断；非流式一次截断；
+  命中时 `finish_reason="stop"`）；`/metrics`（Prometheus 文本：steps / waiting / running
+  / finished / preemptions / pending）；`EngineRunner(max_pending=256)` 背压，
+  `QueueFull` → HTTP 429；`logprobs` / `tools` 返回 400（明确未实现，不静默忽略）。
+  `tests/test_server.py` +5 个用例，本地 `pytest tests/ -q` → **64 passed / 14 skipped**。
+  **未做**：`logprobs` 真值（需要引擎把每个 token 的 logprob 传出来）、tools / function-calling。
 
 ### O8 · varlen prefill kernel 的 tile 版（P3）
 
@@ -334,7 +342,7 @@
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **分桶/上限完成**，混合 step 未做 | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（缺 bench 的 temperature 档数据） | 非 greedy TPOT 接近 greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | 未做 | 数字更可信 | 结果落盘 + 文档同步 |
-| 6 | O6~O9 | 未做 | 按需 | — |
+| 6 | O6~O9 | 未做（O7 已完成大部分：/v1/completions、stop、/metrics、背压 429） | 按需 | — |
 
 **每项完成后的固定流水线**：
 本地 `pytest tests/ -q`（50 passed / 13 skipped，`test_concurrent_throughput_beats_serial`

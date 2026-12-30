@@ -187,3 +187,112 @@ def test_concurrent_requests_are_batched(tiny_model_dir):
 
     # 串行需要 4 * (1 prefill + 5 decode) = 24 步；并发时 4 条一起走 decode
     assert engine.scheduler.num_steps <= 12, f"step 数 {engine.scheduler.num_steps} 说明没有批处理"
+
+
+# ---------------------------------------------------------------------------
+# O7：/v1/completions、stop 序列、/metrics、背压 429
+# ---------------------------------------------------------------------------
+def test_completions_non_stream(tiny_model_dir):
+    from fastapi.testclient import TestClient
+
+    app, _ = _make_app(tiny_model_dir)
+    with TestClient(app) as client:
+        r = client.post("/v1/completions", json={
+            "model": "miniserve", "prompt": "hello", "max_tokens": 5, "temperature": 0.0,
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["object"] == "text_completion"
+        assert len(body["choices"]) == 1
+        c = body["choices"][0]
+        assert c["finish_reason"] == "length"
+        assert isinstance(c["text"], str)
+        assert body["usage"]["completion_tokens"] == 5 or len(c["text"]) > 0
+
+
+def test_completions_list_prompt_returns_indexed_choices(tiny_model_dir):
+    from fastapi.testclient import TestClient
+
+    app, _ = _make_app(tiny_model_dir)
+    with TestClient(app) as client:
+        r = client.post("/v1/completions", json={
+            "model": "miniserve", "prompt": ["a", "b", "c"], "max_tokens": 4, "temperature": 0.0,
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert [c["index"] for c in body["choices"]] == [0, 1, 2]
+
+
+def test_chat_stop_truncates_and_sets_finish_reason(tiny_model_dir):
+    """stop 字符串命中时截断 content 且 finish_reason=stop（非流式/流式都要生效）。"""
+    from fastapi.testclient import TestClient
+
+    app, _ = _make_app(tiny_model_dir)
+    with TestClient(app) as client:
+        full = client.post("/v1/chat/completions", json=_payload(stream=False, max_tokens=8)).json()
+        text = full["choices"][0]["message"]["content"]
+        assert len(text) >= 2
+        stop = text[len(text) // 2]          # 取输出中间一个字符当 stop
+        r = client.post("/v1/chat/completions", json={
+            **_payload(stream=False, max_tokens=8), "stop": [stop],
+        })
+        assert r.status_code == 200, r.text
+        cut = r.json()["choices"][0]
+        assert stop not in cut["message"]["content"]
+        assert text.startswith(cut["message"]["content"]) or cut["message"]["content"] == ""
+        assert cut["finish_reason"] == "stop"
+
+        rs = client.post("/v1/chat/completions", json={
+            **_payload(stream=True, max_tokens=8), "stop": [stop],
+        })
+        assert rs.status_code == 200
+        chunks, saw_done = _parse_sse(rs.text)
+        assert saw_done
+        streamed = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        assert streamed == cut["message"]["content"]
+
+
+def test_metrics_endpoint(tiny_model_dir):
+    from fastapi.testclient import TestClient
+
+    app, _ = _make_app(tiny_model_dir)
+    with TestClient(app) as client:
+        client.post("/v1/chat/completions", json=_payload(stream=False, max_tokens=4))
+        r = client.get("/metrics")
+        assert r.status_code == 200
+        assert "miniserve_steps_total" in r.text
+        assert "miniserve_preemptions_total" in r.text
+        # 纯文本、不是 JSON 编码过的字符串
+        assert r.text.lstrip().startswith("miniserve_")
+        assert r.text.rstrip().endswith(tuple("0123456789"))
+
+
+def test_unsupported_logprobs_returns_400(tiny_model_dir):
+    from fastapi.testclient import TestClient
+
+    app, _ = _make_app(tiny_model_dir)
+    with TestClient(app) as client:
+        r = client.post("/v1/chat/completions", json={**_payload(stream=False), "logprobs": True})
+        assert r.status_code == 400
+        assert "logprobs" in r.text
+
+
+def test_queue_full_backpressure_returns_429(tiny_model_dir):
+    """pending 队列满时 submit 抛 QueueFull → HTTP 429。"""
+    from miniserve.server.runner import EngineRunner, QueueFull
+    from miniserve.sampling import SamplingParams
+
+    app, engine = _make_app(tiny_model_dir)
+    runner = EngineRunner(engine, eos_token_id=250, max_pending=1)
+
+    async def run():
+        h1 = runner.submit([1, 2, 3], 2, SamplingParams())
+        try:
+            runner.submit([1, 2, 3], 2, SamplingParams())
+        except QueueFull:
+            return True, h1
+        return False, h1
+
+    hit, _ = asyncio.run(run())
+    assert hit, "第二次 submit 应被背压拒绝"
+

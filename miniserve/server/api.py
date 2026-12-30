@@ -27,11 +27,81 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..engine import LLMEngine
 from ..sampling import SamplingParams
-from .runner import EngineRunner, RequestHandle, StreamEvent
+from .runner import EngineRunner, QueueFull, RequestHandle, StreamEvent
+
+
+class _StopMatcher:
+    """stop 序列过滤：流式时保留最多 max_len-1 个尾部字符（可能是 stop 的前缀），
+    非流式时一次性截断。命中 stop 后置 `stopped=True`（调用方把 finish_reason 改 stop）。
+    """
+
+    def __init__(self, stops: List[str]):
+        self.stops = [s for s in stops if s]
+        self.max_len = max((len(s) for s in self.stops), default=0)
+        self.text = ""        # 收到的全部文本
+        self.emitted = 0      # 已发给客户端的字符数
+        self.stopped = False
+
+    def feed(self, delta: str) -> str:
+        if self.stopped or not delta:
+            return ""
+        self.text += delta
+        return self._drain(final=False)
+
+    def flush(self) -> str:
+        if self.stopped:
+            return ""
+        return self._drain(final=True)
+
+    def _drain(self, final: bool) -> str:
+        if not self.stops:
+            out = self.text[self.emitted:]
+            self.emitted = len(self.text)
+            return out
+        idx = -1
+        for s in self.stops:
+            j = self.text.find(s, self.emitted)
+            if j != -1 and (idx == -1 or j < idx):
+                idx = j
+        if idx != -1:
+            self.stopped = True
+            out = self.text[self.emitted:idx]
+            self.emitted = idx
+            return out
+        if final:
+            out = self.text[self.emitted:]
+            self.emitted = len(self.text)
+            return out
+        safe_end = max(self.emitted, len(self.text) - (self.max_len - 1))
+        out = self.text[self.emitted:safe_end]
+        self.emitted = safe_end
+        return out
+
+
+def _parse_stops(body: Dict[str, Any]) -> List[str]:
+    s = body.get("stop")
+    if s is None:
+        return []
+    if isinstance(s, str):
+        return [s] if s else []
+    if isinstance(s, list):
+        return [str(x) for x in s if x]
+    return []
+
+
+def _truncate_at_stop(text: str, stops: List[str]) -> tuple[str, bool]:
+    idx = -1
+    for s in stops:
+        j = text.find(s)
+        if j != -1 and (idx == -1 or j < idx):
+            idx = j
+    if idx == -1:
+        return text, False
+    return text[:idx], True
 
 
 # ---------------------------------------------------------------------------
@@ -56,6 +126,13 @@ class ChatTokenizer:
 
     def decode(self, token_ids: List[int]) -> str:
         return self.tok.decode(token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+
+    def encode_text(self, text: str) -> List[int]:
+        """纯文本 prompt 编码（`/v1/completions` 用，不套 chat template）。"""
+        try:
+            return list(self.tok.encode(text, add_special_tokens=False))
+        except TypeError:
+            return list(self.tok.encode(text))
 
 
 class _IncrementalDecoder:
@@ -90,10 +167,11 @@ class _IncrementalDecoder:
 # ---------------------------------------------------------------------------
 # 应用
 # ---------------------------------------------------------------------------
-def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = None) -> FastAPI:
+def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = None,
+               max_pending: int = 256) -> FastAPI:
     chat_tok = ChatTokenizer(tokenizer)
     eos = chat_tok.eos_token_id if eos_token_id is None else eos_token_id
-    runner = EngineRunner(engine, eos_token_id=eos)
+    runner = EngineRunner(engine, eos_token_id=eos, max_pending=max_pending)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -125,6 +203,21 @@ def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = No
             "data": [{"id": app.state.model_name, "object": "model", "owned_by": "miniserve"}],
         }
 
+    @app.get("/metrics")
+    async def metrics() -> Any:
+        """最小 Prometheus 文本格式指标（无额外依赖）。"""
+        sched = engine.scheduler
+        lines = [
+            ("miniserve_steps_total", runner.steps),
+            ("miniserve_waiting_requests", len(sched.waiting)),
+            ("miniserve_running_requests", len(sched.running)),
+            ("miniserve_finished_requests", len(sched.finished)),
+            ("miniserve_preemptions_total", sched.num_preemptions),
+            ("miniserve_pending_requests", runner.num_pending),
+        ]
+        body = "".join(f"{name} {value}\n" for name, value in lines)
+        return Response(content=body, media_type="text/plain; version=0.0.4")
+
     def _build_sampling(body: Dict[str, Any]) -> SamplingParams:
         temperature = float(body.get("temperature", 0.0) or 0.0)
         return SamplingParams(
@@ -132,6 +225,19 @@ def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = No
             top_k=int(body.get("top_k", 0) or 0),
             top_p=float(body.get("top_p", 1.0) or 1.0),
         )
+
+    def _reject_unsupported(body: Dict[str, Any]) -> None:
+        # 还没实现的可选字段：明确 400，不要静默忽略让调用方以为生效了
+        if body.get("logprobs") not in (None, False):
+            raise HTTPException(status_code=400, detail="logprobs 暂不支持")
+        if body.get("tools") or body.get("tool_choice"):
+            raise HTTPException(status_code=400, detail="tools / tool_choice 暂不支持")
+
+    def _submit(prompt_ids: List[int], max_tokens: int, body: Dict[str, Any]) -> RequestHandle:
+        try:
+            return runner.submit(prompt_ids, max_tokens, _build_sampling(body))
+        except QueueFull as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Any:
@@ -143,10 +249,12 @@ def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = No
         if max_tokens <= 0:
             raise HTTPException(status_code=400, detail="max_tokens 必须 > 0")
         stream = bool(body.get("stream", False))
+        _reject_unsupported(body)
+        stops = _parse_stops(body)
         prompt_ids = chat_tok.encode_chat(messages)
         if not prompt_ids:
             raise HTTPException(status_code=400, detail="prompt 编码后为空")
-        handle = runner.submit(prompt_ids, max_tokens, _build_sampling(body))
+        handle = _submit(prompt_ids, max_tokens, body)
         model_name = body.get("model") or app.state.model_name
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -158,24 +266,27 @@ def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = No
                         _chunk(completion_id, created, model_name, delta={"role": "assistant", "content": ""})
                     )
                     decoder = _IncrementalDecoder(chat_tok)
+                    stopm = _StopMatcher(stops)
                     while True:
                         event: StreamEvent = await handle.queue.get()
                         if event.kind == "token":
                             delta = decoder.add(event.token_id)
-                            if delta:
+                            out = stopm.feed(delta)
+                            if out:
                                 yield _sse(
-                                    _chunk(completion_id, created, model_name, delta={"content": delta})
+                                    _chunk(completion_id, created, model_name, delta={"content": out})
                                 )
                         elif event.kind == "finish":
-                            tail = decoder.flush()
+                            tail = stopm.feed(decoder.flush()) + stopm.flush()
                             if tail:
                                 yield _sse(
                                     _chunk(completion_id, created, model_name, delta={"content": tail})
                                 )
+                            finish_reason = "stop" if stopm.stopped else event.finish_reason
                             yield _sse(
                                 _chunk(
                                     completion_id, created, model_name,
-                                    delta={}, finish_reason=event.finish_reason,
+                                    delta={}, finish_reason=finish_reason,
                                     usage={
                                         "prompt_tokens": len(prompt_ids),
                                         "completion_tokens": event.num_output_tokens,
@@ -219,6 +330,9 @@ def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = No
         if error is not None:
             return JSONResponse(status_code=500, content={"error": {"message": error}})
         content = decoder.sent + decoder.flush()
+        content, hit = _truncate_at_stop(content, stops)
+        if hit:
+            finish_reason = "stop"
         usage = {
             "prompt_tokens": len(prompt_ids),
             "completion_tokens": handle.num_sent,
@@ -239,7 +353,142 @@ def create_app(engine: LLMEngine, tokenizer, *, eos_token_id: Optional[int] = No
             "usage": usage,
         }
 
+    @app.post("/v1/completions")
+    async def completions(request: Request) -> Any:
+        """OpenAI 风格 `/v1/completions`：prompt 是裸文本（不套 chat template）。
+
+        prompt 支持字符串或字符串数组；数组时逐条提交、按 index 返回（非流式）。
+        流式只支持单条 prompt（与 OpenAI 一致：stream 下 prompt 必须是字符串）。
+        """
+        body = await request.json()
+        prompt = body.get("prompt")
+        if isinstance(prompt, str):
+            prompts = [prompt]
+        elif isinstance(prompt, list) and prompt and all(isinstance(p, str) for p in prompt):
+            prompts = list(prompt)
+        else:
+            raise HTTPException(status_code=400, detail="prompt 必须是字符串或字符串数组")
+        max_tokens = int(body.get("max_tokens", 16) or 16)
+        if max_tokens <= 0:
+            raise HTTPException(status_code=400, detail="max_tokens 必须 > 0")
+        stream = bool(body.get("stream", False))
+        _reject_unsupported(body)
+        stops = _parse_stops(body)
+        model_name = body.get("model") or app.state.model_name
+        completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+
+        if stream:
+            if len(prompts) != 1:
+                raise HTTPException(status_code=400, detail="stream 模式下 prompt 必须是字符串")
+            prompt_ids = chat_tok.encode_text(prompts[0])
+            if not prompt_ids:
+                raise HTTPException(status_code=400, detail="prompt 编码后为空")
+            handle = _submit(prompt_ids, max_tokens, body)
+
+            async def event_stream() -> AsyncIterator[str]:
+                try:
+                    decoder = _IncrementalDecoder(chat_tok)
+                    stopm = _StopMatcher(stops)
+                    while True:
+                        event: StreamEvent = await handle.queue.get()
+                        if event.kind == "token":
+                            delta = stopm.feed(decoder.add(event.token_id))
+                            if delta:
+                                yield _sse(_complete_chunk(completion_id, created, model_name, delta))
+                        elif event.kind == "finish":
+                            tail = stopm.feed(decoder.flush()) + stopm.flush()
+                            if tail:
+                                yield _sse(_complete_chunk(completion_id, created, model_name, tail))
+                            finish_reason = "stop" if stopm.stopped else event.finish_reason
+                            yield _sse(_complete_chunk(
+                                completion_id, created, model_name, "",
+                                finish_reason=finish_reason,
+                                usage={
+                                    "prompt_tokens": len(prompt_ids),
+                                    "completion_tokens": event.num_output_tokens,
+                                    "total_tokens": len(prompt_ids) + event.num_output_tokens,
+                                },
+                            ))
+                            yield "data: [DONE]\n\n"
+                            break
+                        elif event.kind == "error":
+                            yield _sse({"error": {"message": event.error, "type": "engine_error"}})
+                            yield "data: [DONE]\n\n"
+                            break
+                except asyncio.CancelledError:
+                    handle.cancelled = True
+                    raise
+                finally:
+                    if handle.seq is not None and not handle.seq.is_finished:
+                        handle.cancelled = True
+
+            return StreamingResponse(
+                event_stream(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        choices: List[Dict[str, Any]] = []
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        for idx, text in enumerate(prompts):
+            prompt_ids = chat_tok.encode_text(text)
+            if not prompt_ids:
+                choices.append({"index": idx, "text": "", "finish_reason": "stop"})
+                continue
+            total_prompt_tokens += len(prompt_ids)
+            handle = _submit(prompt_ids, max_tokens, body)
+            decoder = _IncrementalDecoder(chat_tok)
+            finish_reason = "stop"
+            error: Optional[str] = None
+            while True:
+                event = await handle.queue.get()
+                if event.kind == "token":
+                    decoder.add(event.token_id)
+                elif event.kind == "finish":
+                    finish_reason = event.finish_reason or "stop"
+                    break
+                elif event.kind == "error":
+                    error = event.error
+                    break
+            if error is not None:
+                return JSONResponse(status_code=500, content={"error": {"message": error}})
+            content, hit = _truncate_at_stop(decoder.sent + decoder.flush(), stops)
+            if hit:
+                finish_reason = "stop"
+            total_completion_tokens += handle.num_sent
+            choices.append({"index": idx, "text": content, "finish_reason": finish_reason})
+
+        return {
+            "id": completion_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model_name,
+            "choices": choices,
+            "usage": {
+                "prompt_tokens": total_prompt_tokens,
+                "completion_tokens": total_completion_tokens,
+                "total_tokens": total_prompt_tokens + total_completion_tokens,
+            },
+        }
+
     return app
+
+
+def _complete_chunk(completion_id: str, created: int, model: str, text: str, *,
+                    finish_reason: Optional[str] = None,
+                    usage: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "id": completion_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
 
 
 def _sse(payload: Dict[str, Any]) -> str:

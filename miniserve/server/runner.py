@@ -63,12 +63,18 @@ class RequestHandle:
             pass
 
 
+class QueueFull(Exception):
+    """pending 队列超过上限（背压）：HTTP 层应回 429。"""
+
+
 class EngineRunner:
     """独占一个 `LLMEngine` 的后台线程。"""
 
-    def __init__(self, engine: LLMEngine, eos_token_id: Optional[int] = None):
+    def __init__(self, engine: LLMEngine, eos_token_id: Optional[int] = None,
+                 max_pending: int = 256):
         self.engine = engine
         self.eos_token_id = eos_token_id
+        self.max_pending = int(max_pending)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending: Deque[RequestHandle] = deque()
@@ -76,6 +82,11 @@ class EngineRunner:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.steps = 0
+
+    @property
+    def num_pending(self) -> int:
+        with self._lock:
+            return len(self._pending)
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -102,6 +113,10 @@ class EngineRunner:
         loop = asyncio.get_running_loop()
         handle = RequestHandle(loop, list(prompt_ids), max_new_tokens, sampling)
         with self._cond:
+            if len(self._pending) >= self.max_pending:
+                raise QueueFull(
+                    f"pending 队列已满（{self.max_pending}），请稍后重试"
+                )
             self._pending.append(handle)
             self._cond.notify()
         return handle

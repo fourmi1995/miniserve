@@ -52,6 +52,22 @@ import torch
 from ..model.qwen2 import Qwen2ForCausalLM
 
 
+def graph_buckets(max_batch: int) -> List[int]:
+    """decode 图的 batch 分桶：1, 3, 7, 15, …, max_batch（2^k−1，最后一个截到 max_batch）。
+
+    纯 Python，便于单测（不依赖 CUDA）。
+    """
+    if max_batch < 1:
+        raise ValueError("max_batch 必须 >= 1")
+    out = []
+    n = 1
+    while n < max_batch:
+        out.append(n)
+        n = n * 2 + 1
+    out.append(max_batch)
+    return sorted(set(out))
+
+
 class _BatchGraph:
     """一个 batch size 的图 + 它的静态（device / pinned host）输入 buffer。"""
 
@@ -148,14 +164,7 @@ class CudaGraphRunner:
 
     @property
     def buckets(self) -> List[int]:
-        """分桶：1, 3, 7, 15, … 直到 >= max_batch（最后一个桶截到 max_batch）。"""
-        out = []
-        n = 1
-        while n < self.max_batch:
-            out.append(n)
-            n = n * 2 + 1
-        out.append(self.max_batch)
-        return sorted(set(out))
+        return graph_buckets(self.max_batch)
 
     def _pick_bucket(self, n: int) -> Optional[int]:
         """选最小可用的桶 >= n；桶没捕获成功（捕获失败）返回 None。"""

@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from miniserve.quant import dequantize_w4a16, quantize_w4a16, unpack_int4, w4a16_linear
+from miniserve.quant import dequantize_w4a16, quantize_w4a16, unpack_int4, w4a16_linear, w8a16_linear
 
 
 def _rand_w(out_f=64, in_f=256, seed=0):
@@ -108,6 +108,62 @@ def test_w4a16_linear_triton_matches_torch():
 
     y_tri = w4a16_linear(x.cuda(), packed.cuda(), scales.cuda(), group_size=128, use_triton=True)
     y_ref = w4a16_linear(x, packed, scales, group_size=128, use_triton=False)
+    assert torch.allclose(y_tri.cpu().float(), y_ref.float(), atol=1e-2, rtol=1e-2), (
+        f"triton vs torch max diff {(y_tri.cpu().float() - y_ref.float()).abs().max().item()}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# O2：lm_head int8 per-row（w8a16_linear）
+# ---------------------------------------------------------------------------
+def _rand_w8(out_f=64, in_f=256, seed=0):
+    """生成 (int8 权重, fp16 per-row scale)，口径与 quantize_w4a16.py --lm-head-int8 一致。"""
+    g = torch.Generator().manual_seed(seed)
+    w = torch.randn(out_f, in_f, generator=g) * 0.1
+    s = (w.abs().amax(dim=1) / 127.0).clamp(min=1e-8)
+    w8 = torch.clamp(torch.round(w / s.unsqueeze(1)), -127, 127).to(torch.int8)
+    return w8, s.to(torch.float16)
+
+
+def test_w8a16_linear_torch_fallback_matches_dequant():
+    """torch 回退 = 反量化后普通 F.linear，误差应在 1 个量化步长内。"""
+    w8, scales = _rand_w8(64, 256, seed=1)
+    x = (torch.randn(4, 256) * 0.5).to(torch.float16)
+    y = w8a16_linear(x, w8, scales, use_triton=False).float()
+    w_deq = w8.to(torch.float16) * scales.unsqueeze(1)
+    y_ref = torch.nn.functional.linear(x, w_deq).float()
+    assert y.shape == (4, 64)
+    assert torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4), (
+        f"max diff {(y - y_ref).abs().max().item()}"
+    )
+    # 与 fp16 原始权重（未量化）相比误差应很小（int8 7bit）
+    w_fp = w8.float() * scales.float().unsqueeze(1)
+    rel = ((y - torch.nn.functional.linear(x, w_fp.to(torch.float16)).float()).norm()
+           / torch.nn.functional.linear(x, w_fp.to(torch.float16)).float().norm()).item()
+    assert rel < 1e-3
+
+
+def test_w8a16_linear_3d_input_and_bias():
+    w8, scales = _rand_w8(32, 128, seed=2)
+    x = torch.randn(2, 5, 128).to(torch.float16)
+    bias = torch.randn(32).to(torch.float16)
+    y = w8a16_linear(x, w8, scales, bias=bias, use_triton=False)
+    assert y.shape == (2, 5, 32)
+    y_nobias = w8a16_linear(x, w8, scales, use_triton=False)
+    assert torch.allclose(y, y_nobias + bias, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),
+                    reason="需要 CUDA 才能编译 Triton kernel")
+def test_w8a16_linear_triton_matches_torch():
+    from miniserve.quant import kernel as qk
+
+    if not qk.TRITON_AVAILABLE:
+        pytest.skip("没有 Triton")
+    w8, scales = _rand_w8(128, 512, seed=5)
+    x = (torch.randn(8, 512) * 0.5).to(torch.float16)
+    y_tri = w8a16_linear(x.cuda(), w8.cuda(), scales.cuda(), use_triton=True)
+    y_ref = w8a16_linear(x, w8, scales, use_triton=False)
     assert torch.allclose(y_tri.cpu().float(), y_ref.float(), atol=1e-2, rtol=1e-2), (
         f"triton vs torch max diff {(y_tri.cpu().float() - y_ref.float()).abs().max().item()}"
     )
