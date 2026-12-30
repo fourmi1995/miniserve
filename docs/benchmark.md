@@ -707,6 +707,32 @@ llm 权重里剩下最大的一块；查表是 memory-bound，读 467 MB/token �
 - 本地单测 3 个（test_quant.py：int8 查表 vs 显式 dequant 逐位一致 / vs fp16 余弦 ≥0.999 /
   整模型 forward argmax 一致率 ≥0.75）；全量本地 69 passed / 14 skipped，GPU 82 passed / 1 deselected。
 
+### 9.7 O7 服务层：logprobs 真值与 tools / function-calling（3080Ti 端到端）
+
+**改动**：`sampling.token_logprobs` → `Sequence.output_logprobs` → `engine.step`（只对请求了
+logprobs 的 seq 算）→ `StreamEvent.logprob` → HTTP；chat `logprobs: bool` + `top_logprobs`
+（0~20），completions `logprobs: int`（0~5）。`ChatTokenizer.encode_chat(tools=...)` 把工具定义
+透传给 Qwen chat template；`_extract_tool_calls` / `_ToolCallStreamFilter` 解析
+`<tool_call>{json}</tool_call>` → OpenAI `tool_calls` + `finish_reason="tool_calls"`。
+
+**端到端 HTTP 冒烟（Qwen2.5-1.5B-Instruct fp16，端口 8765，greedy）**：
+
+| 请求 | 结果 |
+|---|---|
+| chat `"1+1等于几？只回答数字。"`，`logprobs=True, top_logprobs=3` | token `"2"`，logprob `-1.08e-4`，top3 首项即自身；流式 2 token 与非流式逐项相等 |
+| `/v1/completions` `"The capital of France is"`，`max_tokens=5, logprobs=3` | tokens `[' Paris', '.', ' The', ' capital', ' of']`，token_logprobs `[-1.2582, -0.9074, -1.8431, -1.1599, -0.0754]` |
+| chat + `tools=[get_weather]`，问「北京今天天气怎么样？」非流式 | `finish_reason=tool_calls`，`content=""`，`tool_calls=[{name: get_weather, arguments: {"city": "北京"}}]` |
+| 同上，流式 | 末尾 delta 带 `tool_calls[{index: 0, ...}]`，函数名/参数与非流式一致 |
+
+- 数值：chat logprobs 流式与否一致；completions logprobs 全为负值、格式正确；tools 触发
+  `finish_reason=tool_calls` 且空正文。
+- **验证**：3080Ti `pytest tests/ -q --deselect ...test_concurrent_throughput_beats_serial`
+  → **91 passed**；本地 77 passed / 14 skipped。纯服务层改动不改默认采样路径开销（logprobs
+  只在请求时计算），所以没有重跑吞吐 bench。
+- **踩坑**：`pkill -f miniserve.server.api` 会匹配到 ssh 自己的命令行导致命令中断 →
+  用 `pgrep -f "[m]iniserve.server.api"` 括号技巧；`_completion_logprobs` 需要引擎记录
+  补 `"token_id"` 才能解出 token 文本。
+
 
 
 | 文件 | 内容 |

@@ -472,7 +472,7 @@ max_tokens=32，流式 SSE）、同脚本 `benchmarks/bench_http.py`。
 
 - 不做训练、分布式、多卡通信、MoE。
 - 不重新实现 tokenizer（直接复用 HF `tokenizers` / `AutoTokenizer`）。
-- 不做完整的 OpenAI 兼容面，只做 `/v1/chat/completions` 的流式与非流式。
+- 不做完整的 OpenAI 兼容面，只做 `/v1/chat/completions`、`/v1/completions` 的流式与非流式（含 stop / logprobs / tools）。
 - 不追求绝对性能超过 vLLM，目标是同一量级并能解释差距来源。
 
 ## 仓库结构

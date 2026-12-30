@@ -526,11 +526,22 @@
     状态机处理跨 chunk 标签，产出 OpenAI `tool_calls` 并置 `finish_reason="tool_calls"`。
 - **结果**：`tests/test_server.py` 扩到 15 例（chat/completions logprobs 非流式与流式一致、
   流式逐字符切开的工具块、坏块保留、非法 tool_choice 400、无 chat_template 时 tools 退路），
-  本地 `pytest tests/ -q` → **77 passed / 14 skipped**。未上 GPU 跑 bench（纯服务层改动，
-  logprobs 只在请求时计算，不改变默认采样路径开销）。
+  本地 `pytest tests/ -q` → **77 passed / 14 skipped**。
+  **3080Ti 实测（Qwen2.5-1.5B-Instruct，端口 8765 起服务）**：GPU 全量
+  `pytest tests/ -q --deselect ...test_concurrent_throughput_beats_serial` → **91 passed**；
+  端到端 HTTP 冒烟全部符合预期——
+  - chat `logprobs=True, top_logprobs=3`：`"1+1"` → token `2`，logprob `-1.08e-4`，
+    top3 首项即自身；流式 2 个 token 的 token/logprob 与非流式逐项相等；
+  - `/v1/completions` `prompt="The capital of France is", logprobs=3`：
+    tokens `[' Paris', '.', ' The', ' capital', ' of']`，
+    token_logprobs `[-1.2582, -0.9074, -1.8431, -1.1599, -0.0754]`；
+  - `tools=[get_weather]` + 问「北京今天天气怎么样？」：非流式 `finish_reason=tool_calls`、
+    `content=""`、`tool_calls=[{name: get_weather, arguments: {"city": "北京"}}]`；流式
+    delta 里带 `tool_calls[{index: 0, ...}]` 且函数名与非流式一致。
 - **踩坑**：`_completion_logprobs` 一度拿不到 token → 引擎记录里补 `"token_id"`；
   `lp_vals` 必须在 `if to_sample:` 块内配合 `index_select` 的位置列表，不能直接用
-  `to_sample.index`。
+  `to_sample.index`；远端 `pkill -f miniserve.server.api` 会连 ssh 命令行自身一起匹配杀掉
+  （命令没执行完就断）→ 用 `pgrep -f "[m]iniserve.server.api"` 括号技巧，服务没起来时先确认。
 
 ---
 
