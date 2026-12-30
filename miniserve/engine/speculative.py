@@ -78,6 +78,18 @@ class SpeculativeOutput:
     stats: Optional[SpeculativeStats] = None
 
 
+def _greedy_argmax(logits: torch.Tensor) -> int:
+    """贪心 argmax，**在 fp32 上做** —— 解决 fp16 平局（tie）时 argmax 不确定。
+
+    实测（3080Ti, 3B target，prompt 2 的 pos=77）：两个 token 的 fp16 logits 完全
+    相等（23.171875 == 23.171875）。CUDA 的 fp16 argmax reduction 在这种平局处
+    返回 101894，而 baseline 的单 token decode 路径返回 101068（= 最小索引）——
+    两条路径的 logits 数值一样，只是 tie-break 不同，表现为「投机输出与基线不一致」。
+    fp32 下 torch 的 argmax 保证返回第一个最大值的索引（最小索引），两条路径一致。
+    """
+    return int(logits.float().argmax())
+
+
 class SpeculativeDecoder:
     """用 draft 模型加速 target 模型的贪心解码（单请求）。"""
 
@@ -201,7 +213,7 @@ class SpeculativeDecoder:
                     dl = d_logits                    # 预测位置 base 的分布
                 proposals: List[int] = []
                 for i in range(gamma):
-                    tok = int(dl.argmax())
+                    tok = _greedy_argmax(dl)
                     proposals.append(tok)
                     if i < gamma - 1:
                         dl = self._draft_step(tok, first_pos + i, d_cache)
@@ -231,7 +243,7 @@ class SpeculativeDecoder:
                     # 的分布就是 t_out[0]
                     pred = t_out[0]
                 for i in range(gamma):
-                    if int(pred.argmax()) == proposals[i]:
+                    if _greedy_argmax(pred) == proposals[i]:
                         accepted += 1
                         pred = t_out[idx + i]        # 预测位置 base+idx+i+1 的分布
                     else:
@@ -241,10 +253,10 @@ class SpeculativeDecoder:
                 new_tokens = proposals[:accepted]
                 if accepted < gamma:
                     # 第一个不一致的位置：用 target 的 argmax 纠正
-                    new_tokens.append(int(pred.argmax()))
+                    new_tokens.append(_greedy_argmax(pred))
                 elif remaining > gamma:
                     # 全接受：再从 target 的最后一个分布多采 1 个奖励 token
-                    new_tokens.append(int(pred.argmax()))
+                    new_tokens.append(_greedy_argmax(pred))
                     stats.num_bonus_tokens += 1
                 new_tokens = new_tokens[:remaining]
                 outputs.extend(new_tokens)
@@ -355,7 +367,7 @@ class SpeculativeDecoder:
                     first_pos = base[i] + idx
                     cands: List[int] = []
                     for j in range(gamma):
-                        tok = int(dl.argmax())
+                        tok = _greedy_argmax(dl)
                         cands.append(tok)
                         if j < gamma - 1:
                             dl = self._draft_step(tok, first_pos + j, d_caches[i])
@@ -394,7 +406,7 @@ class SpeculativeDecoder:
                     pred = tl[i] if not has_prefix else t_out[0]
                     accepted = 0
                     for j in range(gamma):
-                        if int(pred.argmax()) == proposals[k][j]:
+                        if _greedy_argmax(pred) == proposals[k][j]:
                             accepted += 1
                             pred = t_out[idx + j]
                         else:
@@ -407,9 +419,9 @@ class SpeculativeDecoder:
                     remaining = max_new_tokens - len(outputs[i])
                     new_tokens = proposals[k][:accepted]
                     if accepted < gamma:
-                        new_tokens.append(int(pred.argmax()))
+                        new_tokens.append(_greedy_argmax(pred))
                     elif remaining > gamma:
-                        new_tokens.append(int(pred.argmax()))
+                        new_tokens.append(_greedy_argmax(pred))
                         stats[i].num_bonus_tokens += 1
                     new_tokens = new_tokens[:remaining]
                     outputs[i].extend(new_tokens)
