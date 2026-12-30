@@ -104,6 +104,9 @@ class CacheConfig:
     # 是否启用 prefix cache（块共享 + 引用计数）。默认关，供消融对照；
     # 开启后相同 prompt 前缀的请求复用已算好的 KV 块，省 prefill 计算与块占用。
     enable_prefix_cache: bool = False
+    # 前缀索引的容量上限（条目数）。0 = 不限制（条目仍随块被覆写而清理）。
+    # 设上限后按 LRU 淘汰最久未命中的前缀条目（O6 驱逐策略实测用）。
+    prefix_cache_max_entries: int = 0
 
     @staticmethod
     def estimate_num_blocks(

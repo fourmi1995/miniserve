@@ -146,6 +146,11 @@ def httpx_limits(concurrency: int):
 
 async def main_async(args) -> Dict:
     prompts = [p.text for p in build_prompts(n=args.num_requests, seed=0)]
+    if getattr(args, "shared_prefix", None):
+        # O6：共享前缀压测 —— 每条 prompt 前面拼同一段长 system prompt（前缀相等，
+        # 只有后缀不同），用 prefix cache 时除第一条外都能命中共享块。
+        shared = Path(args.shared_prefix).read_text(encoding="utf-8").strip()
+        prompts = [shared + "\n\n" + p for p in prompts]
     levels = [int(x) for x in args.concurrency.split(",")]
     rows: List[Dict[str, float]] = []
     url = args.url.rstrip("/")
@@ -191,6 +196,8 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--out", default=str(WORKLOAD_DIR / "results" / "http.json"))
+    ap.add_argument("--shared-prefix", default=None,
+                    help="（O6）共享前缀文本文件：每条请求前置同一段长前缀，压 prefix cache")
     args = ap.parse_args()
 
     payload = asyncio.run(main_async(args))

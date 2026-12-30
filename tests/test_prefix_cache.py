@@ -269,3 +269,54 @@ def test_shared_block_survives_preemption(tiny_model_dir):
     seq_b.kv = eng.kv_pool.allocate_sequence()
     eng.run(max_steps=50)
     assert seq_b.is_finished
+
+
+# ---------------------------------------------------------------------------
+# 5. O6：LRU 容量上限（驱逐策略）
+# ---------------------------------------------------------------------------
+def _tiny_cfg():
+    return ModelConfig(vocab_size=256, hidden_size=64, intermediate_size=128,
+                       num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)
+
+
+def test_prefix_lru_eviction_respects_capacity():
+    """prefix 条目超过上限时按 LRU 淘汰最久未命中的条目。"""
+    cfg = _tiny_cfg()
+    pool = PagedKVCache(2, cfg, num_blocks=64, block_size=4, dtype=torch.float32,
+                        device=torch.device("cpu"), enable_prefix_cache=True,
+                        prefix_cache_max_entries=4)
+    assert pool.prefix_max_entries == 4
+    for i in range(8):
+        _register_prompt(pool, [i * 10 + k for k in range(4)], cfg)   # 每个 prompt 注册 1 条
+    assert len(pool._prefix_index) <= 4
+    assert pool.prefix_evictions >= 4
+    # 最老的条目已被淘汰
+    assert (0, 10, 20, 30) not in pool._prefix_index
+
+
+def test_prefix_lru_touch_keeps_hot_entry():
+    """命中的前缀会被挪到 LRU 末尾（最近用过），不会被淘汰。"""
+    cfg = _tiny_cfg()
+    hot = [1, 2, 3, 4]
+    pool = PagedKVCache(2, cfg, num_blocks=64, block_size=4, dtype=torch.float32,
+                        device=torch.device("cpu"), enable_prefix_cache=True,
+                        prefix_cache_max_entries=2)
+    _register_prompt(pool, hot, cfg)                    # hot
+    _register_prompt(pool, [100, 101, 102, 103], cfg)   # cold
+    blocks, n = pool.match_prefix(hot)                  # touch hot → 变为最近使用
+    assert n == 4
+    for b in blocks:
+        pool.allocator.release(b)                       # 归还 match_prefix retain 的引用
+    _register_prompt(pool, [200, 201, 202, 203], cfg)   # 新增第 3 条 → 应淘汰 cold
+    assert (1, 2, 3, 4) in pool._prefix_index, "hot 条目被错误淘汰"
+    assert (100, 101, 102, 103) not in pool._prefix_index, "cold 条目应被淘汰"
+
+
+def test_prefix_no_eviction_when_unlimited():
+    cfg = _tiny_cfg()
+    pool = PagedKVCache(2, cfg, num_blocks=64, block_size=4, dtype=torch.float32,
+                        device=torch.device("cpu"), enable_prefix_cache=True,
+                        prefix_cache_max_entries=0)
+    for i in range(10):
+        _register_prompt(pool, [i * 10 + k for k in range(4)], cfg)
+    assert len(pool._prefix_index) == 10 and pool.prefix_evictions == 0

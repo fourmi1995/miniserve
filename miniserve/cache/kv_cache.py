@@ -263,6 +263,7 @@ class PagedKVCache:
         device: torch.device,
         kv_dtype: str = "float16",
         enable_prefix_cache: bool = False,
+        prefix_cache_max_entries: int = 0,
     ):
         self.config = config
         self.num_layers = num_layers
@@ -297,6 +298,11 @@ class PagedKVCache:
         # 反查：物理块号 → 它作为「最后一个完整块」的前缀元组，release 归零回池时
         # 用它清理 _prefix_index（否则复用块会读到被覆写的脏缓存）。
         self._block_to_prefix: dict[int, Tuple[int, ...]] = {}
+        # O6 驱逐策略：prefix 索引条目上限（0 = 不限制）+ LRU 顺序表（dict 保序：
+        # 最近命中的放末尾，超限时从头部 pop 最久未用的条目）。
+        self.prefix_max_entries = int(prefix_cache_max_entries or 0)
+        self._prefix_lru: dict[Tuple[int, ...], None] = {}
+        self.prefix_evictions = 0
 
     # ---- int8 量化 / 写入 ----
     def quantize_kv(self, k: torch.Tensor, v: torch.Tensor):
@@ -396,10 +402,34 @@ class PagedKVCache:
             if old is None:
                 self._prefix_index[prefix] = block_id
                 self._block_to_prefix[block_id] = prefix
+                self._prefix_lru[prefix] = None
+                self._evict_prefix_if_needed()
             elif old == block_id:
                 self._block_to_prefix[block_id] = prefix
+                self._prefix_lru.pop(prefix, None)
+                self._prefix_lru[prefix] = None
         seq.prefix_registered_blocks = n_full
         return n_full - first
+
+    def _evict_prefix_if_needed(self) -> int:
+        """O6：prefix 索引超出容量上限时按 LRU 淘汰最久未命中的条目。
+
+        只删索引条目（`_prefix_index` / `_prefix_lru`）；物理块本身的 KV 不动，
+        只是以后 `match_prefix` 找不到它（等于放弃缓存复用）。返回淘汰条数。
+        """
+        if self.prefix_max_entries <= 0:
+            return 0
+        n = 0
+        while len(self._prefix_index) > self.prefix_max_entries and self._prefix_lru:
+            # dict 保序：第一个 key 就是最久未命中的条目（LRU）
+            old_prefix = next(iter(self._prefix_lru))
+            self._prefix_lru.pop(old_prefix, None)
+            blk = self._prefix_index.pop(old_prefix, None)
+            if blk is not None and self._block_to_prefix.get(blk) == old_prefix:
+                self._block_to_prefix.pop(blk, None)
+            self.prefix_evictions += 1
+            n += 1
+        return n
 
     def match_prefix(self, prompt_ids: List[int]) -> Tuple[List[int], int]:
         """在 prefix index 里找 prompt 的最长可共享完整块前缀。
@@ -423,6 +453,10 @@ class PagedKVCache:
                 self.allocator.retain(block_id)
             else:
                 self.allocator.revive(block_id)
+            # 命中的前缀最近被用过 → 挪到 LRU 末尾（O6）
+            if prefix in self._prefix_lru:
+                self._prefix_lru.pop(prefix, None)
+                self._prefix_lru[prefix] = None
             blocks.append(block_id)
         return blocks, len(blocks) * bs
 
@@ -435,6 +469,7 @@ class PagedKVCache:
         prefix = self._block_to_prefix.pop(block_id, None)
         if prefix is not None and self._prefix_index.get(prefix) == block_id:
             del self._prefix_index[prefix]
+            self._prefix_lru.pop(prefix, None)
 
     # ---- 序列管理 ----
     def allocate_sequence(
@@ -461,3 +496,5 @@ class PagedKVCache:
         self.allocator.set_on_allocate(self._evict_prefix_on_allocate)
         self._prefix_index.clear()
         self._block_to_prefix.clear()
+        self._prefix_lru.clear()
+        self.prefix_evictions = 0

@@ -50,6 +50,7 @@ class LLMEngine:
             device=self.device,
             kv_dtype=config.cache.kv_dtype,
             enable_prefix_cache=config.cache.enable_prefix_cache,
+            prefix_cache_max_entries=getattr(config.cache, "prefix_cache_max_entries", 0),
         )
         self.scheduler = Scheduler(config.scheduler, self.kv_pool)
         self._next_seq_id = 0
