@@ -214,3 +214,130 @@ def test_paged_varlen_attn_matches_torch():
     )
     assert got.shape == ref.shape == (total_tok, n_head, hd)
     assert torch.allclose(got.float(), ref.float(), atol=3e-3, rtol=3e-3)
+
+
+def _make_varlen_case(pre_lens, q_lens, n_kv, n_rep, hd, bs, seed=0):
+    """构造一组 packed varlen 测试数据（KV 全量写进分页池、块表不连续）。"""
+    torch.manual_seed(seed)
+    seq_ends = [p + n for p, n in zip(pre_lens, q_lens)]
+    n_seq = len(seq_ends)
+    total_tok = sum(q_lens)
+    max_blocks = max(math.ceil(l / bs) for l in seq_ends)
+    num_blocks = sum(math.ceil(l / bs) for l in seq_ends)
+    k_cache = torch.zeros(num_blocks, bs, n_kv, hd, dtype=torch.float16, device=DEV)
+    v_cache = torch.zeros(num_blocks, bs, n_kv, hd, dtype=torch.float16, device=DEV)
+    block_tables = torch.zeros((n_seq, max_blocks), dtype=torch.int32, device=DEV)
+    nxt = 0
+    for i, l in enumerate(seq_ends):
+        for j in range(math.ceil(l / bs)):
+            block_tables[i, j] = nxt
+            nxt += 1
+    for i, l in enumerate(seq_ends):
+        pos = torch.arange(l, device=DEV)
+        wb = block_tables[i][(pos // bs).long()].long()
+        ws = (pos % bs).long()
+        k_cache[wb, ws] = _rand(l, n_kv, hd, scale=1.0)
+        v_cache[wb, ws] = _rand(l, n_kv, hd, scale=1.0)
+    positions = []
+    for p, n in zip(pre_lens, q_lens):
+        positions.extend(range(p, p + n))
+    pos_t = torch.tensor(positions, dtype=torch.int32, device=DEV)
+    cu_list = [0]
+    for n in q_lens:
+        cu_list.append(cu_list[-1] + n)
+    cu = torch.tensor(cu_list, dtype=torch.int32, device=DEV)
+    sl = torch.tensor(seq_ends, dtype=torch.int32, device=DEV)
+    q = _rand(total_tok, n_kv * n_rep, hd, scale=1.0)
+    return q, k_cache, v_cache, block_tables, sl, cu, pos_t
+
+
+def test_paged_varlen_attn_tiled_matches_torch():
+    """O8：tile 版（BLOCK_M=64 / tl.dot）与 torch 回退一致。
+
+    覆盖：q_len 跨多个 tile（200 = 64+64+64+8）、短 q_len 单 tile（q_len=5）、
+    单 token（q_len=1）、带前缀的 chunked prefill（pre=100 再喂 130）、GQA、
+    跨多个 KV 块（block_size=16）、tile 尾部不满 BLOCK_M 的 mask。
+    """
+    n_kv, n_rep, hd, bs = 2, 3, 64, 16
+    scale = 1.0 / math.sqrt(hd)
+    pre_lens = [0, 100, 0, 7]
+    q_lens = [200, 130, 5, 1]
+    q, k_cache, v_cache, block_tables, sl, cu, pos_t = _make_varlen_case(
+        pre_lens, q_lens, n_kv, n_rep, hd, bs, seed=3
+    )
+    got = ops.paged_varlen_attn(
+        q, k_cache, v_cache, block_tables, sl, cu, pos_t,
+        n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=True,
+        block_q=64,
+    )
+    ref = ops.paged_varlen_attn(
+        q, k_cache, v_cache, block_tables, sl, cu, pos_t,
+        n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=False,
+    )
+    assert got.shape == ref.shape == (sum(q_lens), n_kv * n_rep, hd)
+    assert torch.allclose(got.float(), ref.float(), atol=3e-3, rtol=3e-3)
+
+
+def test_paged_varlen_attn_tiled_auto_selects_long():
+    """O8：不显式给 block_q 时，长 q_len（>=64）自动走 tiled，短 prompt 走逐 token。"""
+    n_kv, n_rep, hd, bs = 2, 2, 64, 16
+    scale = 1.0 / math.sqrt(hd)
+    q, k_cache, v_cache, block_tables, sl, cu, pos_t = _make_varlen_case(
+        [0, 0], [150, 1], n_kv, n_rep, hd, bs, seed=4
+    )
+    got = ops.paged_varlen_attn(
+        q, k_cache, v_cache, block_tables, sl, cu, pos_t,
+        n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=True,
+    )
+    ref = ops.paged_varlen_attn(
+        q, k_cache, v_cache, block_tables, sl, cu, pos_t,
+        n_rep=n_rep, block_size=bs, sm_scale=scale, use_triton=False,
+    )
+    assert torch.allclose(got.float(), ref.float(), atol=3e-3, rtol=3e-3)
+
+
+def test_paged_varlen_attn_tiled_int8_kv_matches_torch():
+    """O8：tiled kernel 的 int8 KV 分支（kernel 内反量化后 fp16 dot）。"""
+    n_kv, n_rep, hd, bs = 2, 2, 64, 16
+    scale = 1.0 / math.sqrt(hd)
+    pre_lens = [0, 50]
+    q_lens = [150, 80]
+    q, k_cache, v_cache, block_tables, sl, cu, pos_t = _make_varlen_case(
+        pre_lens, q_lens, n_kv, n_rep, hd, bs, seed=5
+    )
+    # 量化 KV（per-token per-head symmetric int8），与 paged_flash_decode 单测同口径
+    kf = k_cache.float()
+    vf = v_cache.float()
+    k_scale = kf.abs().amax(dim=-1, keepdim=True) / 127.0
+    v_scale = vf.abs().amax(dim=-1, keepdim=True) / 127.0
+    k_q = torch.round(kf / k_scale.clamp(min=1e-8)).clamp(-127, 127).to(torch.int8)
+    v_q = torch.round(vf / v_scale.clamp(min=1e-8)).clamp(-127, 127).to(torch.int8)
+    k_s = k_scale.squeeze(-1).to(torch.float16)
+    v_s = v_scale.squeeze(-1).to(torch.float16)
+
+    got = ops.paged_varlen_attn(
+        q, k_q, v_q, block_tables, sl, cu, pos_t,
+        n_rep=n_rep, block_size=bs, sm_scale=scale,
+        k_scales=k_s, v_scales=v_s, use_triton=True, block_q=64,
+    )
+    ref = ops.paged_varlen_attn(
+        q, k_q, v_q, block_tables, sl, cu, pos_t,
+        n_rep=n_rep, block_size=bs, sm_scale=scale,
+        k_scales=k_s, v_scales=v_s, use_triton=False,
+    )
+    # int8 量化本身引入 1/127 误差，容差放宽到 5e-3（fp16 反量化路径对精度影响小）
+    assert torch.allclose(got.float(), ref.float(), atol=5e-3, rtol=5e-3)
+
+
+def test_build_varlen_tiles_layout():
+    """O8：tile 表布局（纯 CPU，不依赖 Triton）。"""
+    cu = [0, 5, 5, 204, 205]           # q_lens = 5, 0, 199, 1
+    seq, start, qlen = ops.build_varlen_tiles(cu, 205, 64)
+    assert seq.tolist() == [0, 2, 2, 2, 2, 3]
+    assert start.tolist() == [0, 5, 69, 133, 197, 204]
+    assert qlen.tolist() == [5, 64, 64, 64, 7, 1]
+    # 定长版本：空槽 qlen=0，其余同上
+    seq2, start2, qlen2 = ops.build_varlen_tiles(cu, 205, 64, capacity=8)
+    assert qlen2.tolist() == [5, 64, 64, 64, 7, 1, 0, 0]
+    assert seq2.tolist() == [0, 2, 2, 2, 2, 3, 0, 0]
+    assert ops.varlen_tile_capacity(4, 205, 64) == 4 + (205 + 63) // 64

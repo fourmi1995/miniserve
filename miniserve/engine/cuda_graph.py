@@ -49,6 +49,7 @@ from typing import Dict, List, Optional
 
 import torch
 
+from ..model import ops
 from ..model.qwen2 import Qwen2ForCausalLM
 
 
@@ -120,7 +121,8 @@ class MixedBatchGraph:
 
     def __init__(self, max_batch: int, max_blocks: int, block_size: int,
                  device: torch.device, logits_dtype, n_real: int, T_pad: int,
-                 scratch_block: int, last_idx_t: torch.Tensor):
+                 scratch_block: int, last_idx_t: torch.Tensor,
+                 block_q: int = 0):
         self.max_batch = max_batch
         self.max_blocks = max_blocks
         self.block_size = block_size
@@ -129,6 +131,12 @@ class MixedBatchGraph:
         self.T_pad = T_pad              # 捕获期总 token 数（含占位）
         self.scratch_block = scratch_block
         self.last_idx_t = last_idx_t    # 捕获期 [max_batch] long（取每条 seq 的 last hidden）
+        # O8：是否走 tiled varlen kernel（block_q > 1）以及 tile 表的固定容量。
+        # 0 表示不传 tile（走逐 token 的旧 kernel，短 T 桶用）。
+        self.block_q = int(block_q)
+        self.tile_cap = (
+            ops.varlen_tile_capacity(max_batch, T_pad, self.block_q) if self.block_q > 1 else 0
+        )
 
         self.input_ids = torch.zeros(T_pad, dtype=torch.long, device=device)
         self.positions = torch.zeros(T_pad, dtype=torch.long, device=device)
@@ -139,6 +147,11 @@ class MixedBatchGraph:
         self.block_tables = torch.zeros((max_batch, max_blocks), dtype=torch.int32, device=device)
         self.seq_lens = torch.zeros(max_batch, dtype=torch.int32, device=device)
         self.cu_seqlens = torch.zeros(max_batch + 1, dtype=torch.int32, device=device)
+        # O8：tile 表静态 buffer（定长 capacity；空槽 tile_qlen=0 → kernel 里直接 return）
+        if self.tile_cap > 0:
+            self.tile_seq = torch.zeros(self.tile_cap, dtype=torch.int32, device=device)
+            self.tile_start = torch.zeros(self.tile_cap, dtype=torch.int32, device=device)
+            self.tile_qlen = torch.zeros(self.tile_cap, dtype=torch.int32, device=device)
 
         # pinned host 副本（异步 H2D 的源）
         self.input_ids_h = torch.zeros(T_pad, dtype=torch.long, pin_memory=True)
@@ -151,10 +164,14 @@ class MixedBatchGraph:
         self.seq_lens_h = torch.zeros(max_batch, dtype=torch.int32, pin_memory=True)
         self.cu_seqlens_h = torch.zeros(max_batch + 1, dtype=torch.int32, pin_memory=True)
         self.last_idx_h = torch.zeros(max_batch, dtype=torch.long, pin_memory=True)
+        if self.tile_cap > 0:
+            self.tile_seq_h = torch.zeros(self.tile_cap, dtype=torch.int32, pin_memory=True)
+            self.tile_start_h = torch.zeros(self.tile_cap, dtype=torch.int32, pin_memory=True)
+            self.tile_qlen_h = torch.zeros(self.tile_cap, dtype=torch.int32, pin_memory=True)
         self.graph: Optional[torch.cuda.CUDAGraph] = None
 
     def static_dict(self) -> dict:
-        return {
+        d = {
             "block_tables": self.block_tables,
             "seq_lens": self.seq_lens,
             "write_block": self.write_block,
@@ -164,6 +181,13 @@ class MixedBatchGraph:
             "sidx": self.sidx,
             "last_indices": self.last_idx_t,
         }
+        if self.tile_cap > 0:
+            # O8：静态 tile 表 + tile 行数（定长，形状在捕获时固定）
+            d["tiles"] = (self.tile_seq, self.tile_start, self.tile_qlen)
+        # block_q 显式给出（0/1 = 逐 token 旧 kernel，>1 = tiled）：静态图里不能按
+        # device 张量自动选型（那会 host 同步，图捕获不住）
+        d["block_q"] = self.block_q
+        return d
 
     def copy_inputs_async(self) -> None:
         self.input_ids.copy_(self.input_ids_h, non_blocking=True)
@@ -176,6 +200,21 @@ class MixedBatchGraph:
         self.seq_lens.copy_(self.seq_lens_h, non_blocking=True)
         self.cu_seqlens.copy_(self.cu_seqlens_h, non_blocking=True)
         self.last_idx_t.copy_(self.last_idx_h, non_blocking=True)
+        if self.tile_cap > 0:
+            self.tile_seq.copy_(self.tile_seq_h, non_blocking=True)
+            self.tile_start.copy_(self.tile_start_h, non_blocking=True)
+            self.tile_qlen.copy_(self.tile_qlen_h, non_blocking=True)
+
+    def set_tiles(self, cu_list: List[int]) -> None:
+        """按给定 cu_seqlens 重填 tile 表（host 侧，写 pinned buffer）。"""
+        if self.tile_cap <= 0:
+            return
+        seq, start, qlen = ops.build_varlen_tiles(
+            cu_list, self.T_pad, self.block_q, capacity=self.tile_cap
+        )
+        self.tile_seq_h.copy_(seq)
+        self.tile_start_h.copy_(start)
+        self.tile_qlen_h.copy_(qlen)
 
 
 class _BatchGraph:
@@ -433,6 +472,9 @@ class CudaGraphRunner:
         mg.seq_lens_h.copy_(torch.tensor(seq_ends, dtype=torch.int32))
         mg.cu_seqlens_h.copy_(torch.tensor(cu, dtype=torch.int32))
         mg.last_idx_h.copy_(torch.tensor(last_idx, dtype=torch.long))
+        if mg.tile_cap > 0:
+            # O8：按真实 cu 重填 tile 表（空槽 tile_qlen=0 → kernel 跳过）
+            mg.set_tiles(cu)
 
         # 3) 异步 H2D + replay
         mg.copy_inputs_async()
@@ -453,8 +495,6 @@ class CudaGraphRunner:
 
     def _capture_mixed(self) -> None:
         """按 `mixed_token_buckets` 逐个捕获混合 step 的图（每个 T 一张）。"""
-        from ..model import ops
-
         if not ops.triton_enabled():
             return
         buckets = mixed_token_buckets(self.max_batch, self.max_blocks, self.block_size,
@@ -475,6 +515,8 @@ class CudaGraphRunner:
                     self.logits.dtype, n_real=self.max_batch, T_pad=T,
                     scratch_block=scratch,
                     last_idx_t=torch.zeros(self.max_batch, dtype=torch.long, device=self.device),
+                    # O8：T 桶够大才走 tiled varlen kernel（BLOCK_M=64）；小桶仍逐 token
+                    block_q=64 if T >= 64 else 0,
                 )
                 self._capture_mixed_one(mg)
                 self.mixed_graphs[T] = mg
@@ -510,6 +552,12 @@ class CudaGraphRunner:
         last_idx = [cu[i + 1] - 1 for i in range(mb)]
         mg.last_idx_t.copy_(torch.tensor(last_idx, dtype=torch.long, device=mg.device))
         mg.last_idx_h.copy_(torch.tensor(last_idx, dtype=torch.long))
+        if mg.tile_cap > 0:
+            # O8：捕获期的 tile 表（按捕获布局的 cu 填；replay 时再按真实 cu 重填）
+            mg.set_tiles(cu)
+            mg.tile_seq.copy_(mg.tile_seq_h)
+            mg.tile_start.copy_(mg.tile_start_h)
+            mg.tile_qlen.copy_(mg.tile_qlen_h)
 
         dummy = [self.kv_pool.allocate_sequence() for _ in range(mb)]
         stream = self._capture_stream

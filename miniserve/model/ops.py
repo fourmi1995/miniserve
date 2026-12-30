@@ -577,6 +577,204 @@ if TRITON_AVAILABLE:
         )
 
 
+# ---- O8：tile 版 varlen kernel（BLOCK_M 个 query 一行，tl.dot 用 tensor core）----
+# 原来的 `_varlen_attn_kernel` 每个 program 只算 1 个 query token，K/V 被 n_head 个
+# program 各读一遍、也没用上 `tl.dot`。长 prompt（≥1k）时它成了 TTFT 的瓶颈。
+# 这里把 query 切成 [BLOCK_M, BLOCK_D] 的 tile：一个 program 负责 (tile, head)，
+# K 块只读一次就乘整个 tile（GQA 下同一 KV head 的 n_rep 个 q head 各自 tile 并行，
+# 仍不共享 K/V 的读取，但 tile 内 BLOCK_M 个 query 复用一份 K/V）。
+#
+# 两个入口共用同一份 tile 表（`TILE_SEQ / TILE_START / TILE_QLEN`）：
+#   - eager prefill：host 已知每条 seq 的 q 区间 → `build_varlen_tiles()` 在 host
+#     算好后传 `tiles=`（n_tiles 精确，grid 也精确）；
+#   - 静态图（mixed / verify）：形状在捕获时固定，tile 表放在静态 buffer 里，replay
+#     只 copy 新内容（不能在图里调 `build_varlen_tiles()` —— 它含 `.tolist()`
+#     host 同步，图捕获不住）。`tiles=` 传预建的三张 device 张量。
+#
+# 空 tile（`tile_qlen <= 0`，占位/占坑用）在 kernel 开头直接 return。
+# tile 表每条 seq 的 tile 数 = ceil(q_len / BLOCK_M)（host 全量 Python）；表用
+# `(n_tiles, BLOCK_M)` 个 q 的写回：tile 内第 i 个 query 的全局 token 下标 =
+# `tile_start + i`，但只在 `i < tile_qlen` 时写（tile 尾部不满 BLOCK_M 的 padding
+# 不写，避免覆盖别的 seq）。
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _varlen_attn_tiled_kernel(
+        Q, K, V, BT, SL, POS, OUT,
+        KS, VS,
+        TILE_SEQ, TILE_START, TILE_QLEN,
+        stride_qt, stride_qh,
+        stride_kb, stride_ks, stride_kh,
+        stride_vb, stride_vs, stride_vh,
+        stride_btn, stride_btb,
+        stride_on, stride_oh,
+        stride_sb, stride_ss, stride_sh,
+        n_rep,
+        sm_scale,
+        IS_INT8: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        tile = tl.program_id(0)       # tile 表里的第几个 tile
+        head = tl.program_id(1)
+
+        qlen = tl.load(TILE_QLEN + tile)
+        seq = tl.load(TILE_SEQ + tile)
+        t0 = tl.load(TILE_START + tile)   # 该 tile 第 0 个 query 在 packed 里的下标
+        seq_len = tl.load(SL + seq)
+        kv_head = head // n_rep
+
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        offs_t = tl.arange(0, BLOCK_SIZE)
+
+        # 空槽位（tile_qlen == 0，静态图表 padding）：所有 mask 全 false、循环 0 次、
+        # store mask 空 → 什么都不写。不用 `if qlen <= 0: return`（Triton 对运行时
+        # 条件 early return 的支持随版本不同，这里用数据流无分支表达更稳）。
+        valid_m = offs_m < qlen
+        tok = t0 + offs_m                                  # [BLOCK_M]
+        q_pos = tl.load(POS + tok, mask=valid_m, other=0).to(tl.int32)
+        # 注意：**输入保持 fp16**（不升 fp32）—— `tl.dot` 用 fp16 输入才走 tensor core，
+        # 累加器仍是 fp32（`tl.dot(fp16, fp16)` 的输出是 fp32），不会溢出。
+        # 这里不预先乘 sm_scale（fp16 乘 scale 再 dot 可能溢出），scale 在 fp32 输出上做。
+        q = tl.load(
+            Q + tok[:, None] * stride_qt + head * stride_qh + offs_d[None, :],
+            mask=valid_m[:, None], other=0.0,
+        )
+
+        # 该 tile 内最大的 q_pos 决定 causal 范围（本 tile 的最后一个 query 能看到的
+        # 最多）。q_pos 在 tile 内单调递增，但这里用 max 更稳（能覆盖非单调的调用）。
+        q_pos_max = tl.max(tl.where(valid_m, q_pos, 0), axis=0)
+        n_blocks = tl.where(qlen > 0, (q_pos_max + BLOCK_SIZE) // BLOCK_SIZE, 0)
+
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
+
+        for bi in range(0, n_blocks):
+            blk = tl.load(BT + seq * stride_btn + bi * stride_btb)
+            k_base = blk.to(tl.int64) * stride_kb + kv_head * stride_kh
+            k = tl.load(
+                K + k_base + offs_t[:, None] * stride_ks + offs_d[None, :]
+            )
+            if IS_INT8:
+                # int8 KV：先在 fp32 里乘回 scale，再转回 fp16 给 dot 用
+                ks = tl.load(
+                    KS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                ).to(tl.float32)
+                k = (k.to(tl.float32) * ks[:, None]).to(Q.dtype.element_ty)
+
+            # qk^T：fp16 输入、fp32 累加（Qwen2.5-1.5B 的 qk 原始分数能到 2e4，
+            # fp16 输出会溢出成 inf → 整段 softmax NaN）
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale   # [BLOCK_M, BLOCK_SIZE]
+
+            key_pos = bi * BLOCK_SIZE + offs_t              # [BLOCK_SIZE]
+            valid = (
+                valid_m[:, None]
+                & (key_pos[None, :] < seq_len)
+                & (key_pos[None, :] <= q_pos[:, None])
+            )
+            qk = tl.where(valid, qk, -float("inf"))
+
+            m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+            p = tl.exp(qk - m_new[:, None])
+            alpha = tl.exp(m_i - m_new)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+
+            v_base = blk.to(tl.int64) * stride_vb + kv_head * stride_vh
+            v = tl.load(
+                V + v_base + offs_t[:, None] * stride_vs + offs_d[None, :]
+            )
+            if IS_INT8:
+                vs = tl.load(
+                    VS + blk.to(tl.int64) * stride_sb + offs_t * stride_ss + kv_head * stride_sh
+                ).to(tl.float32)
+                v = (v.to(tl.float32) * vs[:, None]).to(Q.dtype.element_ty)
+
+            # p 转 fp16 再 dot（FlashAttention 常规做法）：p ∈ [0, 1]，fp16 足够，
+            # 累加仍 fp32。用 p.to(fp16) 是为了走 tensor core（fp32 输入会退 TF32）。
+            acc = acc * alpha[:, None] + tl.dot(p.to(Q.dtype.element_ty), v)
+            m_i = m_new
+
+        out = acc / l_i[:, None]
+        tl.store(
+            OUT + tok[:, None] * stride_on + head * stride_oh + offs_d[None, :],
+            out.to(OUT.dtype.element_ty),
+            mask=valid_m[:, None],
+        )
+
+
+def build_varlen_tiles(
+    cu_seqlens,
+    n_q: int,
+    block_m: int,
+    capacity: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """按每条 seq 的 q 区间把 packed token 切成 [BLOCK_M] 的 tile。
+
+    `cu_seqlens`: list[int] 或 1D tensor（packed 的分段边界）；`n_q` = packed 的
+    token 总数；`block_m` = tile 的 query 行数。返回三张 **CPU int32**
+    张量 `(tile_seq, tile_start, tile_qlen)`，可直接 `.to(device)` 或拷贝进
+    静态 buffer（`paged_varlen_attn` 会在需要时自己搬）。
+
+    `capacity` 不为 None 时返回定长表（长度 = capacity）：真实 tile 按顺序填，
+    剩下的槽位 `tile_qlen = 0`（kernel 里直接 return，所以是空操作）。静态图必须
+    用定长（图里 grid 大小在捕获时固定，不能随 replay 变化）；不够时截断（调用方
+    应保证 capacity ≥ Σ ceil(q_len_i / block_m)）。
+
+    host 侧纯 Python，eager 路径用它；静态图路径由 runner 预建（图里不能算）。
+    """
+    if isinstance(cu_seqlens, torch.Tensor):
+        cu_list = cu_seqlens.tolist()
+    else:
+        cu_list = list(cu_seqlens)
+    n_seq = len(cu_list) - 1
+    tile_seq, tile_start, tile_qlen = [], [], []
+    for i in range(n_seq):
+        s, e = int(cu_list[i]), int(cu_list[i + 1])
+        if e <= s:
+            continue
+        t = s
+        while t < e:
+            n = min(block_m, e - t)
+            tile_seq.append(i)
+            tile_start.append(t)
+            tile_qlen.append(n)
+            t += n
+    del n_q  # 由 cu_seqlens[-1] 推导；保留参数是为了调用处语义清楚
+    if capacity is not None:
+        if len(tile_seq) > capacity:
+            tile_seq = tile_seq[:capacity]
+            tile_start = tile_start[:capacity]
+            tile_qlen = tile_qlen[:capacity]
+        pad = capacity - len(tile_seq)
+        if pad > 0:
+            tile_seq.extend([0] * pad)
+            tile_start.extend([0] * pad)
+            tile_qlen.extend([0] * pad)
+    return (
+        torch.tensor(tile_seq, dtype=torch.int32),
+        torch.tensor(tile_start, dtype=torch.int32),
+        torch.tensor(tile_qlen, dtype=torch.int32),
+    )
+
+
+def varlen_tile_capacity(n_seq: int, n_tok: int, block_m: int) -> int:
+    """静态图里 tile 表需要的固定容量（上界）。
+
+    Σ ceil(q_i / BLOCK_M) ≤ n_seq + n_tok / BLOCK_M（每条 seq 最多「多一半」个 tile），
+    所以 `n_seq + ceil(n_tok / BLOCK_M)` 一定够。表很小（几十个 int），多留几个空槽
+    只是几个空 program 立刻 return。
+    """
+    return max(1, int(n_seq) + (int(n_tok) + block_m - 1) // block_m)
+
+
+# TL；DR：tile 表（seq / start / qlen）的容量在静态图里必须是固定常量
+# （= T_PAD / BLOCK_M），空 tile 用 tile_qlen = 0 表示，kernel 里直接 return。
+# 这样图里不需要知道「真实有几条 seq 的 tile」，replay 只换内容、不改 shape。
+
+
 def paged_varlen_attn(
     q: torch.Tensor,                    # [T, n_head, head_dim]（所有 sequence 的 token 拼在一起）
     k_cache: torch.Tensor,              # [num_blocks, block_size, n_kv_head, head_dim]
@@ -593,6 +791,8 @@ def paged_varlen_attn(
     v_scales: Optional[torch.Tensor] = None,
     use_triton: Optional[bool] = None,
     sidx: Optional[torch.Tensor] = None,       # [T] int32，调用方预建的 seq 归属索引（CUDA Graph 用）
+    tiles: Optional[tuple] = None,             # (tile_seq, tile_start, tile_qlen) 三张 int32 张量（静态图用）
+    block_q: Optional[int] = None,             # tile 的 query 行数；None → 64（长 prompt 用 64，短 prompt 用 1）
 ) -> torch.Tensor:
     """变长批的 causal 分页 attention，返回 [T, n_head, head_dim]。
 
@@ -602,6 +802,11 @@ def paged_varlen_attn(
     int8 KV：传 k_scales/v_scales（布局 [num_blocks, block_size, n_kv_head]，fp16），
     kernel 内与 torch 回退里都先 `k.to(fp32) * scale` 反量化再算 attention，
     与 paged_flash_decode 的 IS_INT8 做法一致。
+
+    O8：`block_q > 1` 时走 tiled kernel（[BLOCK_M, BLOCK_D] tile + `tl.dot`），
+    `block_q == 1` 走原来的逐 token kernel。eager 路径按 max q_len 自动选：
+    平均 prompt 很短时逐 token 更省（tile 尾部 padding 会白算）；长 prompt
+    （≥1k）才用 tile。静态图里 tile 表由 runner 预建（`tiles=`）且形状固定。
 
     torch 回退路径语义与 kernel 完全一致（fp32 分数 / softmax / 累加、causal、GQA），
     用于 CPU 单测与无 Triton 环境。
@@ -614,6 +819,70 @@ def paged_varlen_attn(
     n_seq = cu.shape[0] - 1
 
     if q.is_cuda and _use(use_triton) and _is_pow2(block_size) and _is_pow2(head_dim):
+        bt = block_tables.to(torch.int32).contiguous()
+        sl = seq_lens.to(torch.int32).contiguous()
+        pos = positions.to(torch.int32).contiguous()
+        qc = q.contiguous()
+        out = torch.empty_like(qc)
+        is_int8 = k_scales is not None
+        if is_int8:
+            s_sb, s_ss, s_sh = k_scales.stride(0), k_scales.stride(1), k_scales.stride(2)
+        else:
+            s_sb = s_ss = s_sh = 0
+
+        # ---- O8：tile 版（BLOCK_M 个 query 一行，tl.dot）----
+        # 选型：block_q 显式给了就用它（0/1 = 逐 token 旧 kernel，>1 = tiled）；
+        # 否则按「本次 packed 里最大的 q_len」自动选 —— 平均 prompt 很短时逐 token
+        # 版更省（tile 尾部的 padding 会白算），长 prompt（≥ 2*block_q 左右）才用 tile。
+        # 静态图路径必须由 runner 预建 `tiles=` 并显式给 `block_q`（形状固定、图里
+        # 不能算、不能读 device 张量做判断）。
+        if block_q is not None:
+            bq = int(block_q)
+        elif tiles is not None:
+            bq = 64
+        elif n_seq == 1:
+            # 单条 seq：q_len = T，不用读 device 张量
+            bq = 64 if n_tok >= 64 else 1
+        else:
+            q_lens_t = cu[1:] - cu[:-1]
+            bq = 64 if (q_lens_t.numel() > 0 and int(q_lens_t.max()) >= 64) else 1
+        if bq > 1 and tiles is None and n_seq > 0:
+            # eager：host 侧算 tile 表并搬上 GPU（tile 表很小，T/BLOCK_M 行）
+            t_seq, t_start, t_qlen = build_varlen_tiles(cu, n_tok, bq)
+            tiles = (
+                t_seq.to(q.device),
+                t_start.to(q.device),
+                t_qlen.to(q.device),
+            )
+
+        if bq > 1:
+            t_seq, t_start, t_qlen = tiles
+            n_tiles = int(t_seq.shape[0])
+            if n_tiles == 0:
+                return out
+            t_seq = t_seq.to(torch.int32).contiguous()
+            t_start = t_start.to(torch.int32).contiguous()
+            t_qlen = t_qlen.to(torch.int32).contiguous()
+            _varlen_attn_tiled_kernel[(n_tiles, n_head)](
+                qc, k_cache, v_cache, bt, sl, pos, out,
+                k_scales if is_int8 else k_cache,
+                v_scales if is_int8 else v_cache,
+                t_seq, t_start, t_qlen,
+                qc.stride(0), qc.stride(1),
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+                bt.stride(0), bt.stride(1),
+                out.stride(0), out.stride(1),
+                s_sb, s_ss, s_sh,
+                n_rep,
+                sm_scale,
+                IS_INT8=is_int8,
+                BLOCK_M=bq,
+                BLOCK_SIZE=block_size,
+                BLOCK_D=head_dim,
+            )
+            return out
+
         # 每个 token 属于第几条 sequence（全向量化，避免 T 次 Python 循环）
         if sidx is not None:
             # 调用方预建（混合 step 静态图：不能 repeat_interleave —— 它要把
@@ -627,16 +896,6 @@ def paged_varlen_attn(
                 torch.arange(n_seq, device=q.device), cu[1:] - cu[:-1]
             )
             sidx = seq_indices.to(torch.int32).contiguous()
-        bt = block_tables.to(torch.int32).contiguous()
-        sl = seq_lens.to(torch.int32).contiguous()
-        pos = positions.to(torch.int32).contiguous()
-        qc = q.contiguous()
-        out = torch.empty_like(qc)
-        is_int8 = k_scales is not None
-        if is_int8:
-            s_sb, s_ss, s_sh = k_scales.stride(0), k_scales.stride(1), k_scales.stride(2)
-        else:
-            s_sb = s_ss = s_sh = 0
         _varlen_attn_kernel[(n_tok, n_head)](
             qc, k_cache, v_cache, bt, sl, pos, sidx, out,
             k_scales if is_int8 else k_cache,

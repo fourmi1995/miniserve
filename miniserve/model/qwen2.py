@@ -423,6 +423,10 @@ class Qwen2ForCausalLM:
         seq_ends = [pre_lens[i] + q_lens[i] for i in range(n_seq)]
         # 只有 static_varlen 路径会带预建的 token→seq 索引；eager 路径为 None
         sidx_t = None
+        # O8：tile 表与 tile 行数。eager 路径在下面按 q_lens 现算；静态图路径由 runner
+        # 预建后塞进 static_varlen（形状固定，图里不能算）
+        tiles = None
+        block_q = None
 
         if static_decode is not None:
             # 静态 buffer 路径（CUDA Graph）：块表、长度、写入位置全部来自 runner
@@ -446,6 +450,8 @@ class Qwen2ForCausalLM:
             pos_t = static_varlen["pos_t"]
             cu_t = static_varlen["cu_seqlens"]
             sidx_t = static_varlen.get("sidx")
+            tiles = static_varlen.get("tiles")
+            block_q = static_varlen.get("block_q")
         elif use_flash or use_varlen:
             # 循环外一次性把块申请好、把块表/长度搬上 GPU —— 否则 28 层每层都要
             # torch.tensor(list) 触发 host->device 同步，把 kernel 收益全吃掉。
@@ -487,6 +493,20 @@ class Qwen2ForCausalLM:
                 write_block_t = bt[seq_idx_t, (pos_t // block_size).to(torch.long)].to(torch.long)
                 write_slot_t = (pos_t % block_size).to(torch.long)
                 cu_t = torch.tensor(cu_seqlens, dtype=torch.int32, device=hidden.device)
+
+                # O8：tile 表也在循环外算一次（每层复用）。只有长 prompt（最大 q_len
+                # ≥ 64）才走 tiled kernel —— 短 prompt 逐 token 更省（tile 尾部会
+                # 白算 padding）。选型看 host 已知的 q_lens，不读 device 张量。
+                if max(q_lens) >= 64:
+                    block_q = 64
+                    t_seq, t_start, t_qlen = ops.build_varlen_tiles(
+                        cu_seqlens, T, block_q
+                    )
+                    tiles = (
+                        t_seq.to(hidden.device),
+                        t_start.to(hidden.device),
+                        t_qlen.to(hidden.device),
+                    )
 
         for layer_idx in range(cfg.num_hidden_layers):
             layer = f"layers.{layer_idx}."
@@ -531,6 +551,8 @@ class Qwen2ForCausalLM:
                     k_scales=pool.k_scales[layer_idx] if pool.is_int8 else None,
                     v_scales=pool.v_scales[layer_idx] if pool.is_int8 else None,
                     sidx=sidx_t,
+                    tiles=tiles,
+                    block_q=block_q,
                 )                                             # [T, n_head, hd]
                 attn_out = out.reshape(T, n_head * hd)
             else:
