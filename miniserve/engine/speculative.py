@@ -21,10 +21,19 @@ decode 是 memory-bound：一次前向读一遍权重，读 1 个 token 与读 �
 就能用 1 次 target 前向产出多个 token。
 
 这里有三种前向各自走 CUDA Graph（都在 γ、batch=1 的单请求前提下形状固定）：
-- draft 的逐 token 猜 / target 的纠正·奖励单 token 前向 → `CudaGraphRunner`（batch=1）；
-- target 的「一次验证 γ 个候选」→ `VerifyGraphRunner`（1 条 seq、q_len=γ，
+- draft 的逐 token 猜 → `CudaGraphRunner`（batch=1）；
+- target 的「一次验证 [pending] + γ 个候选」→ `VerifyGraphRunner`（1 条 seq、q_len=γ+1，
   走 `paged_varlen_attn` 的静态路径）。验证步是 q_len=γ 的 28 层 eager launch，
   不图化的话它会把投机收益全吃掉（实测加速比 vs 开图基线只有 0.37）。
+
+pending 拼接（O1）
+------------------
+纠正/奖励 token（pending）不再做「target 单 token 前向 + draft 单 token 前向」，
+而是把 pending 直接作为下一轮验证输入的第 0 位（`[pending] + γ 个新候选`，q_len=γ+1），
+它的 next-token 分布来自上一轮 target 自己给出的 `pred`（`pred.argmax() == pending`）。
+这样每轮只有 1 次 target 前向（验证）——之前是 2 次（验证 + pending 单步），
+而单 token 前向读一遍全部权重、和验证步一样贵，省掉它等于把 target 侧成本减半。
+draft 仍需先吃掉 pending 才能继续猜（这一步挪到本轮开头，数量不变）。
 """
 
 from __future__ import annotations
@@ -118,7 +127,9 @@ class SpeculativeDecoder:
                         print(f"[speculative] {attr} 初始化失败，退回 eager: {exc!r}")
 
                 max_blocks = min(getattr(target_pool, "num_blocks", 256), 256)
-                for q_len in range(1, self.gamma + 1):
+                # q_len 取 1..gamma+1：gamma+1 是 O1 的「pending 拼接」路径
+                # （`[pending] + γ 个新候选` 一次验证），其余都是普通 γ 轮
+                for q_len in range(1, self.gamma + 2):
                     try:
                         self.verify_runners[q_len] = VerifyGraphRunner(
                             target_model, target_pool, q_len=q_len, max_blocks=max_blocks
@@ -156,13 +167,17 @@ class SpeculativeDecoder:
         prompt = self._tok(list(prompt_ids))
 
         # prefill：两边都算一遍 prompt，拿到「预测第 1 个 token」的 logits
-        t_logits = self.target.forward(prompt, cache=t_cache, is_prefill=True, past_len=0)[0, -1]
+        tl = self.target.forward(prompt, cache=t_cache, is_prefill=True, past_len=0)[0, -1]
         d_logits = self.draft.forward(prompt, cache=d_cache, is_prefill=True, past_len=0)[0, -1]
         stats.num_target_forwards += 1
         stats.num_draft_forwards += 1
 
-        # 不变式：两边 cache 都持有 cached 个 token 的 KV，logits 用于预测第 cached 个
-        cached = len(prompt_ids)
+        # 不变式（每轮循环开始时）：
+        #   - base：第一个待验证 token 的位置；两边 cache 持有 0..base-1 的 KV；
+        #   - pending：上一轮的纠正/奖励 token，位置 base；已进 outputs 但还没进
+        #     任何一方 cache —— 本轮把它拼进验证输入的第 0 位，不再额外做单 token 前向；
+        #   - tl：target 预测位置 base 的分布（pending 非空时 argmax(tl) == pending）。
+        base = len(prompt_ids)
         outputs: List[int] = []
         pending: Optional[int] = None
 
@@ -172,27 +187,37 @@ class SpeculativeDecoder:
                 gamma = min(self.gamma, remaining)
                 if gamma <= 0:
                     break
+                has_prefix = pending is not None
+                idx = 1 if has_prefix else 0
+                first_pos = base + idx              # proposals[0] 所在位置
 
-                # ---- 1) draft 猜 γ 个候选（γ-1 次前向；有图则走图）----
+                # ---- 1) draft 猜 γ 个候选 ----
+                if has_prefix:
+                    # draft 先吃掉 pending（原本在「pending 推进」里，只是挪到本轮
+                    # 开头；省掉的是 target 那次单 token 前向）
+                    dl = self._draft_step(pending, base, d_cache)
+                    stats.num_draft_forwards += 1
+                else:
+                    dl = d_logits                    # 预测位置 base 的分布
                 proposals: List[int] = []
-                dl = d_logits
                 for i in range(gamma):
                     tok = int(dl.argmax())
                     proposals.append(tok)
                     if i < gamma - 1:
-                        dl = self._draft_step(tok, cached + i, d_cache)
+                        dl = self._draft_step(tok, first_pos + i, d_cache)
                         stats.num_draft_forwards += 1
 
-                # ---- 2) target 一次前向验证 γ 个候选 ----
-                verify_runner = self.verify_runners.get(gamma)
+                # ---- 2) target 一次前向验证 [pending] + γ 个新候选（q_len = γ+1）----
+                verify_tokens = ([pending] if has_prefix else []) + proposals
+                verify_runner = self.verify_runners.get(len(verify_tokens))
                 if verify_runner is not None:
-                    # replay 返回静态输出 buffer 视图：clone 一份（[γ, vocab] 很小），
+                    # replay 返回静态输出 buffer 视图：clone 一份（[L, vocab] 很小），
                     # 免得被下一次 replay 覆写
-                    t_all = verify_runner.replay(proposals, cached, t_cache).clone()
+                    t_out = verify_runner.replay(verify_tokens, base, t_cache).clone()
                 else:
                     # is_prefill=True：需要 causal 掩码（q_len > 1 且带 cache）
-                    t_all = self.target.forward(
-                        self._tok(proposals), cache=t_cache, is_prefill=True, past_len=cached
+                    t_out = self.target.forward(
+                        self._tok(verify_tokens), cache=t_cache, is_prefill=True, past_len=base
                     )[0]
                 stats.num_target_forwards += 1
                 stats.num_iterations += 1
@@ -200,11 +225,15 @@ class SpeculativeDecoder:
 
                 # ---- 3) 逐位比对 ----
                 accepted = 0
-                pred = t_logits                       # 预测位置 cached+0 的分布
+                pred = tl                            # 预测位置 base+idx+0 的分布
+                if has_prefix:
+                    # pending 是上一轮 target 自己的 argmax，直接通过；它之后的位置
+                    # 的分布就是 t_out[0]
+                    pred = t_out[0]
                 for i in range(gamma):
                     if int(pred.argmax()) == proposals[i]:
                         accepted += 1
-                        pred = t_all[i]               # 预测位置 cached+i+1 的分布
+                        pred = t_out[idx + i]        # 预测位置 base+idx+i+1 的分布
                     else:
                         break
                 stats.num_accepted += accepted
@@ -220,29 +249,21 @@ class SpeculativeDecoder:
                 new_tokens = new_tokens[:remaining]
                 outputs.extend(new_tokens)
 
-                # ---- 4) KV cache 截断回确认前缀 + 推进 pending token ----
-                confirmed = cached + accepted
+                # ---- 4) KV cache 截断回确认前缀 ----
+                confirmed = base + idx + accepted
                 if t_cache.seq_len > confirmed:
                     t_cache.truncate(confirmed)
                 if d_cache.seq_len > confirmed:
                     d_cache.truncate(confirmed)
-                # draft 可能比 target 少算 1 个（全接受时它没算最后一个候选）
+                # draft 可能比 target 少算（全接受时它没算最后一个候选）
                 for pos in range(d_cache.seq_len, confirmed):
-                    d_logits = self._draft_step(proposals[pos - cached], pos, d_cache)
+                    self._draft_step(proposals[pos - first_pos], pos, d_cache)
                     stats.num_draft_forwards += 1
 
+                # 纠正/奖励 token 不做单 token 前向：留给下一轮拼进验证输入
                 pending = new_tokens[accepted] if len(new_tokens) > accepted else None
-                if pending is not None:
-                    # 纠正/奖励 token 还没进任何一方的 cache：各补一次单 token 前向
-                    t_logits = self._single_step(
-                        self.target, self.target_runner, pending, confirmed, t_cache
-                    )
-                    d_logits = self._draft_step(pending, confirmed, d_cache)
-                    stats.num_target_forwards += 1
-                    stats.num_draft_forwards += 1
-                    cached = confirmed + 1
-                else:
-                    cached = confirmed
+                tl = pred                            # 预测 pending 位置（下一轮的 base）
+                base = confirmed
 
                 if eos_token_id is not None and eos_token_id in new_tokens:
                     return SpeculativeOutput(

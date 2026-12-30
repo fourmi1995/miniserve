@@ -178,3 +178,46 @@ def test_speculative_gamma_one_still_matches_target(tiny_model_dir):
     got = dec.generate(prompt, max_new_tokens=5)
     assert got.token_ids == ref
     assert tp.allocator.num_allocated == 0 and dp.allocator.num_allocated == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. O1 pending 拼接：每轮 target 只前向 1 次（验证 q_len=γ+1），不再有 pending 单步
+# ---------------------------------------------------------------------------
+def test_pending_concat_halves_target_forwards(tiny_model_dir):
+    mc, w, target = _make_models(tiny_model_dir)
+    draft = Qwen2ForCausalLM(mc, w, device=torch.device("cpu"))
+    tp, dp = _pools(mc)
+    dec = SpeculativeDecoder(target, draft, tp, dp, num_speculative_tokens=4)
+
+    torch.manual_seed(11)
+    prompt = torch.randint(1, 256, (6,), dtype=torch.long).tolist()
+    ref = _target_greedy(target, prompt, 16)
+    got = dec.generate(prompt, max_new_tokens=16)
+    assert got.token_ids == ref
+
+    st = got.stats
+    # 每轮恰好 1 次 target 前向（verify），没有额外的 pending 单步
+    assert st.num_target_forwards == st.num_iterations + 1
+    # 全接受时每轮拿 γ+1 个 token → 16 个 token 只需 1 次 prefill + 4 次验证
+    assert st.num_iterations == 4, st
+
+
+def test_pending_concat_multi_round_with_perturbed_draft(tiny_model_dir):
+    """扰动 draft：pending 拼接在「拒绝 + 纠正」路径上也要逐位一致。"""
+    mc, w, target = _make_models(tiny_model_dir)
+    g = torch.Generator().manual_seed(321)
+    w2 = {k: (v + 0.08 * torch.randn(v.shape, generator=g).to(v.dtype)) for k, v in w.items()}
+    draft = Qwen2ForCausalLM(mc, w2, device=torch.device("cpu"))
+    tp, dp = _pools(mc)
+    dec = SpeculativeDecoder(target, draft, tp, dp, num_speculative_tokens=4)
+
+    torch.manual_seed(13)
+    prompt = torch.randint(1, 256, (5,), dtype=torch.long).tolist()
+    ref = _target_greedy(target, prompt, 24)
+    got = dec.generate(prompt, max_new_tokens=24)
+    assert got.token_ids == ref, f"got={got.token_ids}\nref={ref}"
+    st = got.stats
+    assert st.num_target_forwards == st.num_iterations + 1
+    assert 0.0 <= st.acceptance_rate <= 1.0
+    assert st.num_iterations >= 3
+    assert tp.allocator.num_allocated == 0 and dp.allocator.num_allocated == 0
