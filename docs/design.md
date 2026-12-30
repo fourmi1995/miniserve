@@ -767,8 +767,12 @@ Phase 8 之后（同机同脚本，见 benchmark.md §6 完整对照表）：
 - **无 prefix cache**：相同 system prompt 每条请求都重算。
 - ~~**无 CUDA Graph**：每步 Python 侧构建 cu_seqlens/block_table 的开销仍在。~~
   → Phase 8 补上（TPOT 38 → 7ms / 吞吐 262 → 1209 tok/s @ b16）。
-- **OpenAI 面只做了最小子集**：没有 `/v1/completions`、tools、logprobs、stop 序列。
-- **没有背压**：pending 队列无上限（靠 `max_num_sequences` 在调度器里限流）。
+- ~~**OpenAI 面只做了最小子集**：没有 `/v1/completions`、tools、logprobs、stop 序列。~~
+  → O7 已补：`/v1/completions`、`stop`、`/metrics`、429 背压、logprobs 真值（chat /
+  completions，流式与非流式）、tools / function-calling（`<tool_call>` 解析 + 流式过滤）。
+  仍只支持 `tool_choice` 为 `auto`/`none`。
+- ~~**没有背压**：pending 队列无上限（靠 `max_num_sequences` 在调度器里限流）。~~
+  → `EngineRunner(max_pending=256)`，`QueueFull` → HTTP 429。
 
 ---
 

@@ -48,6 +48,11 @@ class Sequence:
     kv: object = None            # SequenceKVCache（paged 模式），由 engine 挂上
     finish_reason: str = ""
 
+    # O7：logprobs（仅当请求要时才由 engine 填；默认关闭不影响性能）
+    return_logprobs: bool = False
+    top_logprobs: int = 0
+    output_logprobs: List[dict] = field(default_factory=list)
+
     # 计时（wall clock 秒）
     arrival_time: float = 0.0
     first_token_time: Optional[float] = None

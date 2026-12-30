@@ -39,17 +39,21 @@ class StreamEvent:
     finish_reason: str = ""
     num_output_tokens: int = 0
     error: str = ""
+    logprob: Optional[Dict] = None   # O7：{"logprob": float, "top": [(id, lp)]}
 
 
 class RequestHandle:
     """一条在途请求的句柄：异步队列 + 已推给客户端的 token 计数。"""
 
     def __init__(self, loop: asyncio.AbstractEventLoop, prompt_ids: List[int],
-                 max_new_tokens: int, sampling: SamplingParams):
+                 max_new_tokens: int, sampling: SamplingParams,
+                 return_logprobs: bool = False, top_logprobs: int = 0):
         self.loop = loop
         self.prompt_ids = prompt_ids
         self.max_new_tokens = max_new_tokens
         self.sampling = sampling
+        self.return_logprobs = return_logprobs
+        self.top_logprobs = top_logprobs
         self.queue: "asyncio.Queue[StreamEvent]" = asyncio.Queue()
         self.seq = None                 # 引擎线程填上的 Sequence
         self.num_sent = 0
@@ -109,9 +113,11 @@ class EngineRunner:
     # 提交（可在任意线程调用）
     # ------------------------------------------------------------------
     def submit(self, prompt_ids: List[int], max_new_tokens: int,
-               sampling: SamplingParams) -> RequestHandle:
+               sampling: SamplingParams, *, return_logprobs: bool = False,
+               top_logprobs: int = 0) -> RequestHandle:
         loop = asyncio.get_running_loop()
-        handle = RequestHandle(loop, list(prompt_ids), max_new_tokens, sampling)
+        handle = RequestHandle(loop, list(prompt_ids), max_new_tokens, sampling,
+                               return_logprobs=return_logprobs, top_logprobs=top_logprobs)
         with self._cond:
             if len(self._pending) >= self.max_pending:
                 raise QueueFull(
@@ -156,6 +162,8 @@ class EngineRunner:
                 max_new_tokens=handle.max_new_tokens,
                 sampling=handle.sampling,
                 eos_token_id=self.eos_token_id,
+                return_logprobs=handle.return_logprobs,
+                top_logprobs=handle.top_logprobs,
             )
         except Exception as exc:
             handle._push(StreamEvent(kind="error", error=f"add_request failed: {exc!r}"))
@@ -197,8 +205,11 @@ class EngineRunner:
             out = seq.output_ids
             while handle.num_sent < len(out):
                 tok = out[handle.num_sent]
+                idx = handle.num_sent
                 handle.num_sent += 1
-                handle._push(StreamEvent(kind="token", token_id=tok))
+                lp = (seq.output_logprobs[idx]
+                      if handle.return_logprobs and idx < len(seq.output_logprobs) else None)
+                handle._push(StreamEvent(kind="token", token_id=tok, logprob=lp))
             if seq.is_finished:
                 handle._push(
                     StreamEvent(

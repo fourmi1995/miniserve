@@ -17,7 +17,7 @@
 **明确不做（写进 README 的 Non-goals，这是加分项）**
 - 不做训练、不做分布式/多卡通信、不做 MoE。
 - 不做 tokenizer 的从零实现（直接复用 HF `tokenizers`）。
-- 不做完整的 OpenAI 兼容面（只做 `/v1/chat/completions` 流式与非流式）。
+- 不做完整的 OpenAI 兼容面（只做 `/v1/chat/completions`、`/v1/completions` 的流式与非流式，含 stop / logprobs / tools）。
 - 不追求超过 vLLM 的绝对性能。目标是与 vLLM 处于同一量级，并解释差距来源。
 
 ---

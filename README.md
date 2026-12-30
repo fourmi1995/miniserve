@@ -350,8 +350,10 @@ torch.compile 融合、prefix cache、调度细节等工程深度。设计与已
 
 ## Serving 层与 HTTP 并发曲线（Phase 6）
 
-`miniserve/server/`：FastAPI + SSE 的 OpenAI 兼容子集（`/v1/chat/completions` 的
-`stream=true/false`、`/health`、`/v1/models`）。关键设计：
+`miniserve/server/`：FastAPI + SSE 的 OpenAI 兼容子集（`/v1/chat/completions`、
+`/v1/completions` 的 `stream=true/false`、`/health`、`/v1/models`、`/metrics`）。
+chat 支持 `stop`、`logprobs` / `top_logprobs`、`tools`（function-calling）；completions
+支持 `stop` 与 `logprobs`；`tool_choice` 支持 `auto` / `none`；pending 队列满时返回 429。关键设计：
 
 - 引擎**独占一个后台线程**（`EngineRunner`）：`step()` 是同步阻塞的，不能跑在 asyncio
   事件循环里；同时引擎不能并发调用（调度器/块分配器/块池都是单线程状态），所以并发请求

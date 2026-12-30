@@ -167,7 +167,7 @@
     `PagedKVCache._prefix_lru`（dict 保序 LRU，命中/注册挪末尾、超限 pop 最旧）+
     `prefix_evictions` 计数；只删索引不动物理块。单测 3 个（`tests/test_prefix_cache.py`）。
 
-### O7 · 服务层补齐（P3）—— **已完成大部分：/v1/completions、stop、/metrics、背压 429；logprobs / tools 明确 400**
+### O7 · 服务层补齐（P3）—— **已完成：/v1/completions、stop、/metrics、背压 429、logprobs 真值、tools / function-calling**
 
 - **问题**：OpenAI 面只做了最小子集：无 `/v1/completions`、tools、logprobs、stop 序列；
   pending 队列无上限（只靠 `max_num_sequences` 在调度器里限流）。
@@ -178,9 +178,19 @@
   均支持 `stop`（流式用 `_StopMatcher` 保留 `max_len-1` 尾部字符再截断；非流式一次截断；
   命中时 `finish_reason="stop"`）；`/metrics`（Prometheus 文本：steps / waiting / running
   / finished / preemptions / pending）；`EngineRunner(max_pending=256)` 背压，
-  `QueueFull` → HTTP 429；`logprobs` / `tools` 返回 400（明确未实现，不静默忽略）。
-  `tests/test_server.py` +5 个用例，本地 `pytest tests/ -q` → **64 passed / 14 skipped**。
-  **未做**：`logprobs` 真值（需要引擎把每个 token 的 logprob 传出来）、tools / function-calling。
+  `QueueFull` → HTTP 429。
+  **logprobs 真值**（`sampling.token_logprobs` → `Sequence.output_logprobs` →
+  `engine.step` 仅对请求了 logprobs 的 seq 做 `log_softmax` + `gather` + 可选 `topk` →
+  `StreamEvent.logprob` → HTTP）：chat `logprobs: bool` + `top_logprobs`（0~20）→
+  `choices[].logprobs.content[{token, logprob, bytes, top_logprobs}]`（流式逐 token chunk 带）；
+  completions `logprobs: int`（0~5）→ `choices[].logprobs{tokens, token_logprobs, top_logprobs}`；
+  越界 400。
+  **tools / function-calling**：`ChatTokenizer.encode_chat(messages, tools=...)` 把
+  OpenAI 工具定义透传给 `apply_chat_template(tools=...)`（模板不支持 → `UnsupportedFeature` → 400）；
+  输出用 `_extract_tool_calls` 解析 Qwen `<tool_call>{json}</tool_call>` 块 → OpenAI
+  `tool_calls` 且 `finish_reason="tool_calls"`（流式用 `_ToolCallStreamFilter` 状态机处理跨
+  chunk 的标签）；`tool_choice` 只接受 `auto`/`none`（`none` 时不注入 tools），其余 400。
+  `tests/test_server.py` 扩到 15 个用例，本地 `pytest tests/ -q` → **77 passed / 14 skipped**。
 
 ### O8 · varlen prefill kernel 的 tile 版（P3）
 
@@ -493,6 +503,35 @@
 - **踩坑**：服务端 `nohup ... &` 在 ssh 非交互 shell 里会被 SIGHUP 杀掉 →
   用 `setsid nohup ... < /dev/null &` 才能稳定后台拉起 uvicorn。
 
+### 2.12 O7 · 服务层补齐（logprobs 真值 + tools / function-calling）
+
+- **问题**：O7 前半 `/v1/completions`、`stop`、`/metrics`、429 背压已做，但 `logprobs`
+  与 `tools` 还明确 400；需要引擎把每个 token 的 logprob 真正传出来，并接上
+  function-calling 的模板注入与输出解析。
+- **改进**：
+  - **引擎侧**：`sampling.token_logprobs(logits, token_ids, top_k=0)`（`log_softmax` +
+    `gather` + 可选 `topk`，一次 `.tolist()` 取回）；`Sequence` 加
+    `return_logprobs / top_logprobs / output_logprobs`；`LLMEngine.add_request(...,
+    return_logprobs=False, top_logprobs=0)`；`step()` 只对请求了 logprobs 的 seq 用
+    `rows.index_select(...)` 算（位置映射 `lp_map`），记录
+    `{"logprob", "token_id", "top"}`；`EngineRunner.submit(...)` 透传，`StreamEvent.logprob`
+    带出。
+  - **HTTP 侧**：`_logprobs_args(body, chat=...)`（chat：`logprobs` bool + `top_logprobs`
+    0~20；completions：`logprobs` int 0~5；越界 400）；非流式/流式 chat 写
+    `choices[].logprobs.content`，completions 写 `tokens / token_logprobs / top_logprobs`。
+  - **tools**：`ChatTokenizer.encode_chat(messages, tools=...)` → `apply_chat_template(tools=...)`
+    （`TypeError` → `UnsupportedFeature` → 400）；`tool_choice` 只允许 `auto`/`none`
+    （`none` 不注入 tools），其余 400；`_extract_tool_calls` 解析 Qwen
+    `<tool_call>{json}</tool_call>`（解析失败原样留正文），流式用 `_ToolCallStreamFilter`
+    状态机处理跨 chunk 标签，产出 OpenAI `tool_calls` 并置 `finish_reason="tool_calls"`。
+- **结果**：`tests/test_server.py` 扩到 15 例（chat/completions logprobs 非流式与流式一致、
+  流式逐字符切开的工具块、坏块保留、非法 tool_choice 400、无 chat_template 时 tools 退路），
+  本地 `pytest tests/ -q` → **77 passed / 14 skipped**。未上 GPU 跑 bench（纯服务层改动，
+  logprobs 只在请求时计算，不改变默认采样路径开销）。
+- **踩坑**：`_completion_logprobs` 一度拿不到 token → 引擎记录里补 `"token_id"`；
+  `lp_vals` 必须在 `if to_sample:` 块内配合 `index_select` 的位置列表，不能直接用
+  `to_sample.index`。
+
 ---
 
 ## 3. 后续安排（建议顺序与验收门槛）
@@ -504,10 +543,10 @@
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **完成**（混合图 TTFT 24~38×，§2.9） | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | **完成**（中文维基 4096 token：ppl 32.35 / +7.13%，优于英文 wikitext 40.14，仍不如 512-token 中文 30.64） | 校准集需同时匹配目标域 + 内容分布 | 结果落盘 + 文档同步 |
-| 6 | O6~O9 | **O6 完成**（HTTP 共享前缀 TTFT 9~10.6× + LRU 驱逐策略，§2.11）；O7 已完成大部分；O8/O9 未做 | 按需 | — |
+| 6 | O6~O9 | **O6 完成**（HTTP 共享前缀 TTFT 9~10.6× + LRU 驱逐策略，§2.11）；**O7 完成**（logprobs 真值 + tools，§2.12）；O8/O9 未做 | 按需 | — |
 
 **每项完成后的固定流水线**：
-本地 `pytest tests/ -q`（72 passed / 14 skipped，`test_concurrent_throughput_beats_serial`
+本地 `pytest tests/ -q`（当前 77 passed / 14 skipped，`test_concurrent_throughput_beats_serial`
 与 `test_w4a16_group_size_choice_changes_fidelity` 偶发抖动可单独重跑）→ 推送 → 3080Ti `git pull`（先清掉未跟踪的
 `benchmarks/results/*.json`）→ 跑对应 bench → 把新指标写进 `benchmarks/results/*.json`
 与 `benchmark.md` / `design.md` / `plan.md` / 本文 → commit + push。

@@ -21,7 +21,7 @@ import torch
 from ..cache import PagedKVCache
 from ..config import EngineConfig
 from ..model.qwen2 import KVCacheProtocol, Qwen2ForCausalLM
-from ..sampling import SamplingParams
+from ..sampling import SamplingParams, token_logprobs
 from .outputs import GenerationOutput, StepResult
 from .scheduler import Scheduler, ScheduledStep
 from .sequence import Sequence, SequenceStatus
@@ -118,6 +118,8 @@ class LLMEngine:
         max_new_tokens: int = 64,
         sampling: Optional[SamplingParams] = None,
         eos_token_id: Optional[int] = None,
+        return_logprobs: bool = False,
+        top_logprobs: int = 0,
     ) -> Sequence:
         seq = Sequence(
             seq_id=self._next_seq_id,
@@ -125,6 +127,8 @@ class LLMEngine:
             max_new_tokens=max_new_tokens,
             sampling=sampling or SamplingParams(),
             eos_token_id=eos_token_id,
+            return_logprobs=bool(return_logprobs),
+            top_logprobs=int(top_logprobs or 0),
         )
         self._next_seq_id += 1
         # prefix cache：开启且池支持时，先查可共享的完整块前缀。命中的块已被
@@ -239,8 +243,26 @@ class LLMEngine:
                 from ..sampling import batch_sample
 
                 toks = batch_sample(rows, [step.seqs[i].sampling for i in to_sample]).tolist()
+            # O7：只有请求了 logprobs 的 seq 才算（不拖慢默认路径）
+            lp_pos = [p for p, i in enumerate(to_sample) if step.seqs[i].return_logprobs]
+            lp_map: dict = {}
+            if lp_pos:
+                lp_vals = token_logprobs(
+                    rows.index_select(0, torch.tensor(lp_pos, dtype=torch.long,
+                                                       device=rows.device)),
+                    [toks[p] for p in lp_pos],
+                    top_k=max(step.seqs[to_sample[p]].top_logprobs for p in lp_pos),
+                )
+                lp_map = {to_sample[p]: v for p, v in zip(lp_pos, lp_vals)}
         for i, tok in zip(to_sample, toks):
             seq = step.seqs[i]
+            if i in lp_map:
+                v = lp_map[i]
+                seq.output_logprobs.append({
+                    "logprob": float(v["logprob"]),
+                    "token_id": int(tok),
+                    "top": [(int(tid), float(lg)) for tid, lg in v["top"][:seq.top_logprobs]],
+                })
             seq.append_output(tok, now)
             if seq.eos_token_id is not None and tok == seq.eos_token_id:
                 seq.mark_finished("stop")

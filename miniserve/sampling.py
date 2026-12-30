@@ -131,4 +131,28 @@ def batch_sample(logits: torch.Tensor, sampling_params, generator: torch.Generat
     probs = batch_sampling_probs(logits, sampling_params)
     return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
 
+def token_logprobs(logits: torch.Tensor, token_ids, top_k: int = 0):
+    """返回每行「被采样 token 的 logprob」及可选的 top-k logprob 列表（O7）。
 
+    logits: [N, vocab]（与 token_ids 一一对应）。返回 list[dict]：
+    {"logprob": float, "top": [(token_id, logprob), ...]}。
+    只做一次 log_softmax +（可选）一次 topk，最后一次性 .tolist() 取回 CPU。
+    """
+    import torch as _t
+
+    lp = _t.log_softmax(logits.float(), dim=-1)
+    ids = _t.tensor(list(token_ids), dtype=_t.long, device=logits.device)
+    chosen = lp.gather(1, ids.unsqueeze(1)).squeeze(1)
+    if top_k and top_k > 0:
+        k = min(int(top_k), lp.shape[-1])
+        vals, idx = _t.topk(lp, k, dim=-1)
+        chosen_l = chosen.tolist()
+        vals_l = vals.tolist()
+        idx_l = idx.tolist()
+        return [
+            {"logprob": float(chosen_l[i]),
+             "top": [(int(idx_l[i][j]), float(vals_l[i][j])) for j in range(k)]}
+            for i in range(lp.shape[0])
+        ]
+    chosen_l = chosen.tolist()
+    return [{"logprob": float(x), "top": []} for x in chosen_l]
