@@ -489,12 +489,16 @@ python benchmarks/bench_speculative.py --target $M \
 | W4A16 RTN（对称 int4） | 37.3472 | **+23.69%** | 0/8 序列、40/256 token | 5.22 | 1231.6 | 1982 |
 | **W4A16 GPTQ**（group 128，512 token 校准） | **30.6374** | **+1.47%** | **2/8 序列、142/256 token** | **5.15** | **1271.5** | 1982 |
 | W4A16 RTN + **`lm_head` int8 per-row**（O2） | **37.234** | +23.33% | 0/8 序列、34/256 token | **5.29** | **1233.0** | **1749.9** |
+| W4A16 GPTQ + **wikitext-2 4096 token**（O3） | **40.1386** | **+32.9%** | — | 5.47 | 1216.2 | 1982 |
 
 - GPTQ 把精度损失从 +23.69% 压到 **+1.47%**（16× 改善），且推理速度不变
   （输出格式与 RTN 完全一致，kernel 同一条路径，权重位宽一样）。
 - 贪心一致率从 40/256 提到 **142/256**；剩余差异是 4bit 权重的固有噪声
   （top1/top2 接近时 argmax 翻转），不是校准 bug。
-- 校准集很小（512 token），换更大的校准集（如 C4 抽 128 条 × 2048 token）还能再降一点。
+- 校准集很小（512 token 中文短文本）→ **换长语料未必更好**：O3 用 wikitext-2 test 的
+  4096 token 英文校准（581.5s）后，在这段 169 字符中文评测文本上 ppl = **40.14（+32.9%）**，
+  反而比 RTN（+23.69%）还差。**校准集要与目标域匹配**（英文 wiki ≠ 中文评测域），
+  长度不是关键。
 
 ### 9.2 int8 KV cache
 
@@ -605,6 +609,7 @@ target 一次验证 `[pending] + γ 个候选` → `VerifyGraphRunner`（1 条 s
 | `http_vllm.json` | vLLM（默认，含 CUDA Graph）HTTP 并发曲线 |
 | `http_vllm_eager.json` | vLLM（`--enforce-eager`）HTTP 并发曲线 |
 | `quant_w4a16_gptq.json` | GPTQ 校准版 W4A16（ppl / 8×32 输出） |
+| `quant_w4a16_gptq_wikitext.json` | O3：wikitext-2 4096 token 英文校准的 GPTQ（ppl 40.14） |
 | `quant_w4a16_kv_int8.json` | W4A16 + int8 KV cache（显存 / TPOT / ppl） |
 | `prefix_cache.json` | prefix cache 开关对照（TTFT / 块占用 / 输出一致性） |
 | `speculative.json` | 投机解码 γ=2/3/4 扫描（α / 加速比 / 逐位一致率；O1 pending 拼接版） |

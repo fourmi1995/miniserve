@@ -89,6 +89,12 @@
   方向不变。
 - **验证口径**：`scripts/gptq_calibrate.py` 重跑 → 更新 `benchmarks/results/quant_w4a16_gptq.json`
   与 `benchmark.md` §9.1 对比表。
+- **结果（3080Ti，2026-12-30，见 §2.9）**：`--calib-file` 已加（`scripts/gptq_calibrate.py`）；
+  wikitext-2 test 取 4096 token 校准（112 层，**581.5s**，648 MB qweight+scales）。
+  **不理想但重要**：在项目自带评测文本（169 字符中文）上 ppl = **40.1386**（比 RTN 37.3472
+  的 +23.69% 还差，+32.9%），**远差于原 512 token 中文短校准的 30.6374**。
+  → 结论：**校准集要与目标域匹配**（英文 wiki 语料 vs 中文评测域不匹配），长度不是关键；
+  原短中文校准的 +1.47% 不是侥幸。结果落盘 `benchmarks/results/quant_w4a16_gptq_wikitext.json`。
 
 ### O4 · CUDA Graph：分桶捕获 + `max_blocks` 配置化 + 混合 step（P2）
 
@@ -391,7 +397,7 @@
 | 2 | O2 量化 embed / lm_head | **lm_head 完成**（§2.7），embed 未做 | 权重再 −0.23 GB（已达成） | ppl 退化 ≤ 1%，TPOT 不回退 |
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **分桶/上限完成**，混合 step 未做 | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
-| 5 | O3 GPTQ 校准集 / ppl 语料 | **进行中**（3080Ti 后台跑 4096 token wikitext-2 校准） | 数字更可信 | 结果落盘 + 文档同步 |
+| 5 | O3 GPTQ 校准集 / ppl 语料 | **已试**（wikitext-2 4096 token 英文校准反而更差：ppl 40.14 vs 原 30.64） | 校准集需与目标域匹配 | 结果落盘 + 文档同步 |
 | 6 | O6~O9 | 未做（O7 已完成大部分：/v1/completions、stop、/metrics、背压 429） | 按需 | — |
 
 **每项完成后的固定流水线**：
