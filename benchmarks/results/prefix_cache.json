@@ -4,12 +4,17 @@
   "suffix_tokens": 8,
   "block_size": 16,
   "max_new_tokens": 16,
+  "concurrent": false,
   "off": {
-    "ttft_ms_median": 91.89,
-    "ttft_ms_min": 91.03,
+    "ttft_ms_median": 82.01,
+    "ttft_ms_min": 80.39,
+    "e2e_ms_per_request": 193.95,
+    "wall_s": 3.103,
     "blocks_peak": 34,
     "blocks_peak_after_warmup": 33,
     "prefix_entries": 0,
+    "prefix_hit_tokens": 0,
+    "throughput_tok_s": 82.5,
     "outputs": [
       [
         99553,
@@ -86,11 +91,15 @@
     ]
   },
   "on": {
-    "ttft_ms_median": 30.92,
-    "ttft_ms_min": 30.65,
+    "ttft_ms_median": 26.88,
+    "ttft_ms_min": 26.64,
+    "e2e_ms_per_request": 138.65,
+    "wall_s": 2.218,
     "blocks_peak": 34,
     "blocks_peak_after_warmup": 33,
     "prefix_entries": 40,
+    "prefix_hit_tokens": 0,
+    "throughput_tok_s": 115.4,
     "outputs": [
       [
         99553,
@@ -166,7 +175,7 @@
       ]
     ]
   },
-  "ttft_speedup": 2.972,
+  "ttft_speedup": 3.051,
   "block_ratio": 1.0,
   "outputs_identical": true
 }

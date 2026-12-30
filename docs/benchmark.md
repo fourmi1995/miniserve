@@ -532,6 +532,18 @@ block_size=16，warmup 一条把前缀写进缓存后测后续请求。
   释放后才能复用，所以峰值并不降；prefix cache 的显存收益出现在**并发多请求
   同时共享同一前缀**时（`tests/test_prefix_cache.py` 的峰值块测试守这条）。
 
+**O6：并发场景**（`bench_prefix_cache.py --concurrent`，8 条请求同时进引擎，
+共享 512 token 前缀 + 8 token 后缀）：
+
+| 配置 | 中位 TTFT (ms) | blocks_peak | wall (s) | 吞吐 (tok/s) |
+|---|---|---|---|---|
+| 关 | 440.56 | 272 | 1.225 | 209.0 |
+| 开 | **40.75** | **48（−82%）** | **0.394** | **649.7** |
+
+- **并发下 TTFT 10.8×**（440.6 → 40.8 ms）、**blocks_peak 272 → 48（−82%）**、
+  吞吐 3.1×；输出逐字节一致。并发时共享前缀块只分配/计算一次，这才是 prefix cache
+  显存收益兑现的场景（串行时 3.0× / 块数不变）。
+
 ### 9.4 投机解码（target 1.5B + draft 0.5B）
 
 三条前向全部走 CUDA Graph：draft 逐 token 猜 → `CudaGraphRunner`（batch=1）；
@@ -612,6 +624,7 @@ target 一次验证 `[pending] + γ 个候选` → `VerifyGraphRunner`（1 条 s
 | `quant_w4a16_gptq_wikitext.json` | O3：wikitext-2 4096 token 英文校准的 GPTQ（ppl 40.14） |
 | `quant_w4a16_kv_int8.json` | W4A16 + int8 KV cache（显存 / TPOT / ppl） |
 | `prefix_cache.json` | prefix cache 开关对照（TTFT / 块占用 / 输出一致性） |
+| `prefix_cache_concurrent.json` | O6：并发共享前缀对照（TTFT 10.8× / blocks_peak −82%） |
 | `speculative.json` | 投机解码 γ=2/3/4 扫描（α / 加速比 / 逐位一致率；O1 pending 拼接版） |
 | `speculative_3b.json` | 3B target + 0.5B draft 的投机扫描（「draft 相对更小」假设验证） |
 | `quant_w4a16_lm8.json` | w4a16 RTN + `lm_head` int8 per-row（O2） |

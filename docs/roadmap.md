@@ -140,6 +140,11 @@
 - **预期结果**：并发共享前缀时 TTFT 与显存双降；数据补进 `benchmark.md` §9.3。
 - **验证口径**：`bench_prefix_cache.py` 新增并发输出，`tests/test_prefix_cache.py` 守住
   块引用计数与 preemption 路径。
+- **结果（3080Ti，2026-12-30，见 §2.10）**：`bench_prefix_cache.py --concurrent` 已加并实测：
+  8 条同前缀（512 token）请求同时提交，TTFT **440.56 → 40.75 ms（10.8×）**、
+  `blocks_peak` **272 → 48（−82%）**、吞吐 209 → 650 tok/s、输出逐字节一致；
+  串行档 TTFT 82.0 → 26.9 ms（3.05×，与旧数据 2.97× 一致）。
+  **未做**：前缀驱逐/LRU 上限策略、HTTP 层共享前缀压测。
 
 ### O7 · 服务层补齐（P3）—— **已完成大部分：/v1/completions、stop、/metrics、背压 429；logprobs / tools 明确 400**
 
