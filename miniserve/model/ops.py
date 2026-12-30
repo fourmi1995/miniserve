@@ -383,7 +383,8 @@ if TRITON_AVAILABLE:
         ml_off = seq * stride_mn + head * stride_mh + split * stride_ms
         tl.store(PART_M + ml_off, m_i)
         tl.store(PART_L + ml_off, l_i)
-        tl.store(PART_ACC + acc_off + offs_d, acc)
+        # BLOCK_D 可能是补齐到 2 次幂的（> head_dim），写 part_acc 必须按真实 head_dim mask
+        tl.store(PART_ACC + acc_off + offs_d, acc, mask=mask_d)
 
 
 def paged_flash_decode(
