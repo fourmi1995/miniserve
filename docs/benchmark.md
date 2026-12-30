@@ -495,15 +495,21 @@ python benchmarks/bench_speculative.py --target $M \
 | W4A16 RTN + **`lm_head` int8 per-row**（O2） | **37.234** | +23.33% | 0/8 序列、34/256 token | **5.29** | **1233.0** | **1749.9** |
 | W4A16 RTN + **`lm_head` + `embed_tokens` int8 per-row**（O2 完成） | **37.2473** | +23.35% | 0/8 序列 | **5.76** | **1387.3** | **1526.9** |
 | W4A16 GPTQ + **wikitext-2 4096 token**（O3） | **40.1386** | **+32.9%** | — | 5.47 | 1216.2 | 1982 |
+| W4A16 GPTQ + **中文维基 4096 token**（O3 完成） | **32.3492** | **+7.13%** | 0/8 序列、22/256 token | 6.10 | 1309.7 | 1981 |
 
 - GPTQ 把精度损失从 +23.69% 压到 **+1.47%**（16× 改善），且推理速度不变
   （输出格式与 RTN 完全一致，kernel 同一条路径，权重位宽一样）。
 - 贪心一致率从 40/256 提到 **142/256**；剩余差异是 4bit 权重的固有噪声
   （top1/top2 接近时 argmax 翻转），不是校准 bug。
-- 校准集很小（512 token 中文短文本）→ **换长语料未必更好**：O3 用 wikitext-2 test 的
+- 校准集很小（512 token 中文短文本）→ **换长语料未必更好**：O3 先用 wikitext-2 test 的
   4096 token 英文校准（581.5s）后，在这段 169 字符中文评测文本上 ppl = **40.14（+32.9%）**，
-  反而比 RTN（+23.69%）还差。**校准集要与目标域匹配**（英文 wiki ≠ 中文评测域），
-  长度不是关键。
+  反而比 RTN（+23.69%）还差 → **校准集要与目标域匹配**（英文 wiki ≠ 中文评测域）。
+- **再换同域中文长语料（O3 完成）**：改用中文维基（wikimedia/wikipedia 20231101.zh，
+  799 段正文、4096 token，687.1s）校准 → ppl **32.3492（+7.13%）** —— 比英文 wikitext
+  （+32.9%）好 4.6 倍，明显验证「域匹配 > 长度」；但**仍不如原 512 token 中文短校准的
+  30.64（+1.47%）**：长语料包含大量与评测无关的维基百科句式、且 4096 token 摊薄了
+  「指令/问答」类文本（校准集里原本混了 workload prompts 的问答分布），说明
+  **校准集的内容分布（不只是语言）也要贴近目标 workload**，4096 token 不是越长越好。
 
 ### 9.2 int8 KV cache
 
@@ -696,6 +702,7 @@ llm 权重里剩下最大的一块；查表是 memory-bound，读 467 MB/token �
 | `http_vllm_eager.json` | vLLM（`--enforce-eager`）HTTP 并发曲线 |
 | `quant_w4a16_gptq.json` | GPTQ 校准版 W4A16（ppl / 8×32 输出） |
 | `quant_w4a16_gptq_wikitext.json` | O3：wikitext-2 4096 token 英文校准的 GPTQ（ppl 40.14） |
+| `quant_w4a16_gptq_zh.json` | O3 完成：中文维基 4096 token 校准的 GPTQ（ppl 32.35，+7.13%） |
 | `quant_w4a16_kv_int8.json` | W4A16 + int8 KV cache（显存 / TPOT / ppl） |
 | `prefix_cache.json` | prefix cache 开关对照（TTFT / 块占用 / 输出一致性） |
 | `prefix_cache_concurrent.json` | O6：并发共享前缀对照（TTFT 10.8× / blocks_peak −82%） |
