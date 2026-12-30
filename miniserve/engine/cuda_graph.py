@@ -11,9 +11,9 @@ replay 时只有一次 `cudaGraphLaunch`，Python 侧不再逐个算子跑。
 难点与做法
 ----------
 1. **动态形状**：图里的 grid / 内存地址在捕获时固定。这里的做法是
-   - **按 batch size 捕获 N = 1..max_batch 各一张**（decode 的 batch 就是 running 里
-     decode 序列的条数，1..max_num_sequences 很有限），不做 padding —— 每个 batch
-     独自一张图，不浪费算力；
+   - **按 batch 分桶捕获：1, 3, 7, 15, …, max_batch**（2^k−1，decode 的 batch 是
+     running 里 decode 序列的条数）；replay 时对任意 N 选最小够用的桶，不足桶大小的
+     行用第 0 条 seq 的 cache 占位（同地址写覆盖无害），返回结果只取前 N 行；
    - 所有「随数据变化」的量（input_ids、positions、block_tables、seq_lens、
      write_block、write_slot）都放在**静态输入 buffer** 里，replay 前用
      `copy_` 写入；图里的算子只引用这些 buffer 的地址，不新建张量。
@@ -256,8 +256,10 @@ class CudaGraphRunner:
             wslots.extend([wslots[0]] * pads)
 
         # 2) 写 pinned host buffer（纯 host memcpy，不碰 GPU）
-        g.input_ids_h.copy_(torch.tensor(input_ids, dtype=torch.long))
-        g.positions_h.copy_(torch.tensor(positions, dtype=torch.long))
+        #    input_ids/positions 只有 n 个真实值（bucket 行由下面 pad 补），其余数组
+        #    上面已经 pad 到 bucket 长度
+        g.input_ids_h[:n].copy_(torch.tensor(input_ids, dtype=torch.long))
+        g.positions_h[:n].copy_(torch.tensor(positions, dtype=torch.long))
         g.block_tables_h.copy_(torch.tensor(bt_rows, dtype=torch.int32))
         g.seq_lens_h.copy_(torch.tensor(seq_ends, dtype=torch.int32))
         g.write_block_h.copy_(torch.tensor(wblocks, dtype=torch.long))
