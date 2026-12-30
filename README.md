@@ -299,6 +299,22 @@ Phase 6 的压测把最大的一块瓶颈量出来了：**32 并发 TTFT 2765.9m
 预算的长尾一起消失）。与 vLLM `--enforce-eager` 的差距从 15× 收窄到 1.16×。
 设计与踩坑见 [docs/design.md](docs/design.md) Phase 7。
 
+### O8（roadmap）：tiled varlen prefill kernel —— 长 prompt 再加速
+
+上面这版 varlen kernel 每个 program 只算 1 个 query token（`BLOCK_M=1`）：K/V 每块被
+`n_head` 个 program 重复读、也没用上 `tl.dot` 的 tensor core，prompt ≥1k token 时算术强度低。
+O8 新增 `ops._varlen_attn_tiled_kernel`：grid `(n_tiles, n_head)`，一个 program 算
+`[BLOCK_M=64, head_dim]` 的 Q tile（`tl.dot` fp16 输入 / fp32 累加，tile 永不跨 sequence），
+tile 表 `build_varlen_tiles` 在 host 侧算好；eager 路径 `max(q_lens) >= 64` 自动走 tiled，
+短 prompt 仍逐 token；CUDA Graph 混合图有定长 tile 表静态 buffer（`MixedBatchGraph.set_tiles`），
+`VerifyGraphRunner` 保持逐 token。
+
+效果（3080Ti，Qwen2.5-1.5B-Instruct fp16，单条长 prompt prefill step）：prompt 1024 →
+**165.3 → 62.6 ms（2.64×）**，prompt 2048 → **530.1 → 115.7 ms（4.58×）**；op 级单算子
+seq_len 1024 → **4.499 → 0.323 ms（13.9×）**。`tests/test_ops.py` 新增 4 例（多 tile 长
+q_len 混合 prefill/decode、自动选型、int8 KV、tile 表布局），3080Ti 全量 **95 passed**。
+详见 [docs/roadmap.md](docs/roadmap.md) §2.13 / [docs/benchmark.md](docs/benchmark.md) §9.8。
+
 ## Phase 8：decode CUDA Graph
 
 Phase 7 之后 TTFT 压到 206ms，但 **TPOT 还卡在 45~49ms** —— 而 1.5B fp16 权重 3.3GB ÷
@@ -447,6 +463,9 @@ max_tokens=32，流式 SSE）、同脚本 `benchmarks/bench_http.py`。
 | 32 | 204.6 / **10.8** / **1805.3** | 177.6 / 37.4 / 750.7 | 122.7 / 6.5 / **2960.6** |
 
 单位：TTFT p50 / TPOT p50（ms），吞吐 tok/s。
+
+> 注：以上 HTTP 数据是 Phase 7/8 口径（平均 prompt ~60 token）；O8 的 tiled varlen kernel
+> 只在长 prompt（max q_len ≥ 64）触发，这套 HTTP 曲线基本不受影响（见上文 O8 小节）。
 
 **这组数怎么读（差距归因，不粉饰）**：
 

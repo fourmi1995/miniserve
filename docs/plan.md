@@ -362,3 +362,24 @@ miniserve/
   5.80ms / verify q_len=5 5.78ms / draft 单步 2.80ms，一轮 1×5.8 + 4×2.8 ≈ 17ms 产 2.1
   token ≈ 8.0ms/token vs 纯图 5.8ms/token —— 瓶颈已转移到 draft（0.5B 在 batch=1 下也是
   延迟受限）。要净赚需 draft 更小或 draft 也一次算多个候选。
+
+---
+
+## 10. O8（roadmap）· tiled varlen prefill kernel
+
+> 属于 `docs/roadmap.md` 的 O1~O9 后续清单（不属于 Phase 0~9 主线）。记录在这里是因为
+> 它改的是 Phase 7 的 `paged_varlen_attn`。
+
+- **问题**：Phase 7 的 varlen kernel 每个 program 只算 1 个 query token（`BLOCK_M=1`），
+  K/V 每块被 `n_head` 个 program 重复读、没用 `tl.dot`，长 prompt（≥1k）算术强度低。
+- **实现**：`ops.py` 新增 `_varlen_attn_tiled_kernel`（grid `(n_tiles, n_head)`，
+  `BLOCK_M=64`，`tl.dot` fp16 输入 / fp32 累加，tile 不跨 seq）、`build_varlen_tiles` /
+  `varlen_tile_capacity`、`paged_varlen_attn(..., block_q=, tiles=)`；
+  `forward_packed` eager 路径 layer 循环外建一次 tile 表（`max(q_lens) >= 64` 才走 tiled）；
+  `MixedBatchGraph` 加定长 tile 表静态 buffer（T≥64 桶 `block_q=64`、小桶 0，
+  replay 前 `set_tiles(cu)`），`VerifyGraphRunner` 仍逐 token。
+- **实测（3080Ti）**：op 级 seq_len 1024 → 4.499 → 0.323 ms（**13.9×**）；
+  引擎级 prefill step（Qwen2.5-1.5B fp16，单条长 prompt）：prompt 1024 →
+  165.3 → **62.6 ms（2.64×）**，prompt 2048 → 530.1 → **115.7 ms（4.58×）**。
+- **测试**：`tests/test_ops.py` 新增 4 例（多 tile 长 q_len 混合 prefill/decode、自动选型、
+  int8 KV、tile 表布局）；3080Ti 全量 **95 passed**；本地 77 passed / 18 skipped。

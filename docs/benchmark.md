@@ -735,6 +735,48 @@ logprobs 的 seq 算）→ `StreamEvent.logprob` → HTTP；chat `logprobs: bool
 
 
 
+### 9.8 O8 · tiled varlen prefill kernel（3080Ti）
+
+**改动**：`ops.py` 新增 `_varlen_attn_tiled_kernel`（grid `(n_tiles, n_head)`，
+`BLOCK_M=64`，Q tile `[BLOCK_M, BLOCK_D]`，`tl.dot` fp16 输入 + fp32 累加）、
+`build_varlen_tiles` / `varlen_tile_capacity`（host 侧 tile 表）、
+`paged_varlen_attn(..., block_q=, tiles=)`（`block_q>1` 走 tiled；eager 按
+`max(q_lens) >= 64` 自动选）；`forward_packed` eager 路径在 layer 循环外建一次
+tile 表；`MixedBatchGraph` 加定长 tile 表 + `set_tiles(cu)`（T≥64 桶 `block_q=64`，
+小桶 0）；`VerifyGraphRunner` 仍逐 token（q_len ≤ 5）。
+
+**op 级**（`o8_bench.py`，n_head=12 / n_kv=2 / head_dim=128 / block_size=16，
+`block_q=1` vs `block_q=64`，CUDA event 计时取均值）：
+
+| 场景 | 逐 token | tile64 | 加速 |
+|---|---|---|---|
+| 单条 seq 256（q_len=seq_len） | 0.339 ms | 0.174 ms | 1.95× |
+| 单条 seq 512 | 1.219 ms | 0.229 ms | 5.32× |
+| 单条 seq 1024 | 4.499 ms | 0.323 ms | **13.91×** |
+| chunked prefill（prefix 1024, q=64） | 0.517 ms | 0.251 ms | 2.06× |
+| chunked prefill（prefix 1024, q=256） | 1.749 ms | 0.253 ms | 6.91× |
+| 多 seq 混合（2×512 + 2×8, packed） | 2.216 ms | 0.238 ms | 9.31× |
+
+**引擎级 prefill step**（`o8_bench_engine.py`，Qwen2.5-1.5B-Instruct fp16，
+`use_cuda_graph=False`，单条长 prompt，chunk=prompt_len，5 次中位数）：
+
+| prompt_len | 逐 token | tile64 | 加速 |
+|---|---|---|---|
+| 1024 | 165.3 ms | **62.6 ms** | **2.64×** |
+| 2048 | 530.1 ms | **115.7 ms** | **4.58×** |
+
+**数值与回归**：`tests/test_ops.py` 新增 4 例（多 tile 长 q_len 混合 prefill/decode +
+GQA + 跨块、自动选型、int8 KV、tile 表布局）→ 3080Ti `test_ops.py` **11 passed**，
+全量 `pytest tests/ -q --deselect ...test_concurrent_throughput_beats_serial` →
+**95 passed**。mixed 图（tiles）vs eager 的 greedy 输出 3 组逐位一致
+（`[1500]`、`[700,1,1,1]`、`[300,300,50,20]`）。
+
+**结论**：短 prompt 不受影响（<64 仍逐 token，无 padding 浪费）；长 prompt（≥1k）
+端到端 prefill 2.6~4.6×，attention 单算子 14×（模型其余部分摊薄）。当前平均 prompt
+~60 token 时该优化基本不触发；吞吐型长 prompt 场景直接受益。
+
+
+
 | 文件 | 内容 |
 |---|---|
 | `baseline_hf_b1.json` | HF sdpa 串行基线 |

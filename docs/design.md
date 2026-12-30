@@ -801,6 +801,8 @@ for i in range(n_seq):
 - **不 materialize**：直接在 kernel 里按 `block_table` 读分页 KV；
 - **并行维度是 query token**：grid = `(T, n_head)`，每个 program 负责「1 个 token × 1 个 head」，
   沿自己 causal 范围内的 KV block 走 online softmax；
+  （O8 起长 prompt 改走 tiled 版 grid = `(n_tiles, n_head)`、`BLOCK_M=64` + `tl.dot`，
+  见下文「O8：tiled varlen prefill kernel」；短 prompt 仍走这一版）
 - **与 decode 的分工**：decode 只有 1 个 query，并行度必须靠切 KV（`paged_flash_decode` 的
   split-KV）；prefill 天然有 T 个 query，按 token 并行就够了。
 
@@ -867,12 +869,51 @@ Phase 4 那组「attention 回退 vs kernel」的消融前提没被破坏。
 ### 已知不足（Phase 7）
 
 - **每个 program 只算 1 个 query token**（`BLOCK_M=1`）：K/V 会被 `n_head` 个 program 重复读，
-  算术强度低，也没法用 `tl.dot` 的 tensor core。prompt 很长（≥1k token）时应该改成
-  `BLOCK_M=64/128` 的 tile 版 + `tl.dot`，并保证一个 program 不跨 sequence 边界。
-  当前 workload 的 prompt 平均 ~60 token，先按正确性优先实现。
-- **只支持 fp16 KV**：int8 KV cache 还没接进来（`paged_flash_decode` 已支持）。
+  算术强度低，也没法用 `tl.dot` 的 tensor core。~~prompt 很长（≥1k token）时应该改成
+  `BLOCK_M=64/128` 的 tile 版 + `tl.dot`，并保证一个 program 不跨 sequence 边界。~~
+  → **O8 已补上**（见下文「O8：tiled varlen prefill kernel」）。
+- **只支持 fp16 KV**：~~int8 KV cache 还没接进来~~ → 已接（`IS_INT8` 分支，O2）。
 - **`block_size` / `head_dim` 必须是 2 的幂**（`tl.arange` 的硬要求），否则自动回退 torch。
 - ~~**vLLM 对照尚未完成**~~ → Phase 6/7/8 已补全（见 benchmark.md §6）。
+
+### O8：tiled varlen prefill kernel（BLOCK_M=64 + tl.dot）
+
+**问题**：上面那条「BLOCK_M=1」的不足 —— 每个 program 只有 1 个 query token，
+K/V 每块被 `n_head` 个 program 各读一遍、没有 tensor core，长 prompt 时算术强度很低
+（op 级 seq_len 1024 要 4.5 ms）。
+
+**方案**：新增 `_varlen_attn_tiled_kernel`（与原 `_varlen_attn_kernel` 同接口风格，
+`block_q == 1` 走原 kernel）：
+
+- **grid = `(n_tiles, n_head)`**：一个 program 负责「一个 `[BLOCK_M, BLOCK_D]` 的 Q tile
+  × 一个 head」，tile 永远不跨 sequence（tile 表是 host 侧按每条 seq 的 q 区间切的）。
+- **tile 表**（host 预计算，`build_varlen_tiles`）：三张 int32 表
+  `tile_seq / tile_start / tile_qlen`；每条 seq 的 tile 数 = `ceil(q_len / BLOCK_M)`，
+  tile 内第 i 个 query 的全局 token 下标 = `tile_start + i`，只在 `i < tile_qlen` 时读写
+  （尾部不满 BLOCK_M 的 padding 行 mask 掉）。
+- **`tl.dot` 用 fp16 输入、fp32 累加**：
+  `qk = tl.dot(q_fp16, tl.trans(k_fp16)).to(fp32) * sm_scale`，
+  `acc += tl.dot(p.to(fp16), v_fp16)`；Q/K 加载后**不升 fp32**（fp32 输入会退 TF32），
+  也不预乘 scale（fp16 先乘可能溢出）。IS_INT8：fp32 乘 scale 后转回 fp16 再 dot。
+- **causal 上界**：`q_pos_max = max(q_pos over tile)` → `n_blocks =
+  (q_pos_max + block_size) // block_size`，与 BLOCK_M=1 版同口径。
+- **空槽**：静态图里 tile 表定长、空槽 `tile_qlen=0` → `valid_m` 全 false、
+  `n_blocks = tl.where(qlen > 0, ..., 0)` → 0 次循环 + store mask 空（兼容性比
+  `if qlen <= 0: return` 好）。
+- **选型**：eager 按 host 的 `max(q_lens) >= 64` 自动选（短 prompt 仍逐 token，不浪费
+  padding）；`forward_packed` 在 layer 循环外建一次 tile 表供 28 层复用。静态图路径
+  必须显式传 `block_q`（`static_varlen["block_q"]`）：`MixedBatchGraph` 的 T≥64 桶 = 64、
+  小桶 = 0（`static_dict` 无条件带上，避免走「按 device 张量自动选型」的 host 同步 →
+  图捕获失败）；`MixedBatchGraph` 有定长 tile 表静态 buffer（容量
+  `varlen_tile_capacity(n_seq, n_tok, block_m) = n_seq + ceil(n_tok/BLOCK_M)`），
+  replay 前 `set_tiles(cu)` 按真实 `cu_seqlens` 重填后异步 H2D；`VerifyGraphRunner`
+  （q_len ≤ 5）仍逐 token。
+- **数值**：`tests/test_ops.py` 新增 4 例（多 tile 长 q_len 混合 prefill/decode + GQA +
+  跨块、自动选型、int8 KV、tile 表布局），3080Ti `test_ops.py` 11 passed，全量 95 passed；
+  mixed 图（tiles）vs eager 3 组 greedy 输出逐位一致。
+- **实测（3080Ti）**：op 级 seq_len 1024 → 4.499 → **0.323 ms（13.9×）**；
+  引擎级 prefill step（Qwen2.5-1.5B fp16，单条长 prompt）：prompt 1024 →
+  **165.3 → 62.6 ms（2.64×）**，prompt 2048 → **530.1 → 115.7 ms（4.58×）**。
 
 ---
 

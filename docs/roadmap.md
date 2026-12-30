@@ -192,14 +192,39 @@
   chunk 的标签）；`tool_choice` 只接受 `auto`/`none`（`none` 时不注入 tools），其余 400。
   `tests/test_server.py` 扩到 15 个用例，本地 `pytest tests/ -q` → **77 passed / 14 skipped**。
 
-### O8 · varlen prefill kernel 的 tile 版（P3）
+### O8 · varlen prefill kernel 的 tile 版（P3）—— **已完成**
 
 - **问题**：`paged_varlen_attn` 每个 program 只算 1 个 query token（`BLOCK_M=1`），
   K/V 被 `n_head` 个 program 重复读，也没用 `tl.dot` 的 tensor core；prompt ≥1k token 时
   算术强度低。
 - **改进**：`BLOCK_M=64/128` 的 tile 版 + `tl.dot`，一个 program 不跨 sequence 边界。
   当前平均 prompt ~60 token，收益要在长 prompt 才有。
-- **验证口径**：长 prompt（≥1k）TTFT 对比；`tests/test_triton_ops.py` 数值一致。
+- **验证口径**：长 prompt（≥1k）TTFT 对比；`tests/test_ops.py` 数值一致。
+- **结果（3080Ti，2026-12-30，见 §2.13）**：新增 `_varlen_attn_tiled_kernel`
+  （grid `(n_tiles, n_head)`，`BLOCK_M=64`，Q tile `[64, 128]`，`tl.dot` fp16 输入 /
+  fp32 累加）+ host 侧 tile 表 `build_varlen_tiles`（`(tile_seq, tile_start, tile_qlen)`）
+  + `paged_varlen_attn(..., block_q=, tiles=)`；eager 长 prompt（max q_len ≥ 64）自动走
+  tiled，短 prompt 仍逐 token（选型不读 device 张量）。CUDA Graph mixed 路径按 T 桶
+  固定 `block_q`（T ≥ 64 → 64、否则 0），静态 tile 表 `MixedBatchGraph.tiles`
+  （`varlen_tile_capacity` = max_batch + ceil(T/64)）+ replay 时 `set_tiles(cu)`；
+  VerifyGraphRunner 保持逐 token（q_len ≤ 5）。
+  **op 级**（单条 seq，n_head=12/n_kv=2/hd=128/bs=16）：seq_len 256 → 512 → 1024，
+  0.339→1.219→4.499 ms 降到 0.174→0.229→0.323 ms（**1.95× / 5.32× / 13.91×**）；
+  chunked prefill（prefix 1024 + q 64/256）2.06× / 6.91×；多 seq 混合（2×512+2×8）9.31×。
+  **引擎级 prefill step**（Qwen2.5-1.5B fp16，use_cuda_graph=False，单条长 prompt，
+  chunk=prompt_len）：prompt 1024 → **165.3 → 62.6 ms（2.64×）**，prompt 2048 →
+  **530.1 → 115.7 ms（4.58×）**。
+  数值：`tests/test_ops.py` 新增 4 例（多 tile 长 q_len 混合 prefill/decode、
+  自动选型、int8 KV、tile 表布局）→ 3080Ti `test_ops.py` 11 passed，全量 **95 passed**；
+  mixed 图（tiles）vs eager 的 greedy 生成 3 组用例逐位一致（单条 1500 chunked、
+  700+1+1+1 混合、300/300/50/20 混合）。
+- **踩坑**：`tl.dot` 要 fp16 输入才走 tensor core（fp32 输入退 TF32，精度/速度都不划算）；
+  Q 保持 fp16、`qk*sm_scale` 在 fp32 输出上做（fp16 先乘 scale 可能溢出）；`p` 转 fp16
+  再 `tl.dot(p, v)`。静态图里的 tile 表必须定长（空槽 `tile_qlen=0`，kernel 用 mask+0 次
+  循环表达，不用运行时 `if ... return`），replay 只换内容不改形状；静态图路径若漏传
+  `block_q` 会走「按 device 张量自动选型」→ `.max().item()` host 同步 → 图捕获失败。
+  引擎级测量每次 `load_weights` 会 OOM（KV 池占 80% 显存），要 `del engine +
+  empty_cache()` 后再建下一个。
 
 ### O9 · 杂项（P3）
 
@@ -543,6 +568,80 @@
   `to_sample.index`；远端 `pkill -f miniserve.server.api` 会连 ssh 命令行自身一起匹配杀掉
   （命令没执行完就断）→ 用 `pgrep -f "[m]iniserve.server.api"` 括号技巧，服务没起来时先确认。
 
+### 2.13 O8 · tiled varlen prefill kernel（BLOCK_M=64 + tl.dot）
+
+- **问题**：`paged_varlen_attn`（Phase 7）每个 program 只算 1 个 query token：
+  K/V 的每个块被 `n_head` 个 program 各读一遍，`tl.sum(q*k)` 也没用 tensor core。
+  短 prompt（平均 ~60 token）时它够用，长 prompt（≥1k）时算术强度很低 ——
+  实测 op 级 seq_len 1024 需要 4.5 ms（12 head × 1024×1024 的注意力），
+  与 `paged_flash_decode` 的效率差一个数量级。
+- **改进**：
+  - **`_varlen_attn_tiled_kernel`**（`ops.py`）：grid `(n_tiles, n_head)`，一个 program
+    负责一个 `[BLOCK_M, BLOCK_D]` 的 Q tile（`BLOCK_M=64`），沿 causal 范围遍历 KV 块：
+    `qk = tl.dot(q, tl.trans(k)) * sm_scale`（fp16 输入、fp32 累加）、mask
+    （`key_pos < seq_len` 且 `key_pos <= q_pos`，其中 q_pos 是 tile 内各 token 的绝对位置）、
+    向量化 online softmax（`m_i/l_i/alpha` 都是 `[BLOCK_M]`）、
+    `acc += tl.dot(p.to(fp16), v)`。tile 尾部不满 BLOCK_M 的行用 `valid_m` mask 掉
+    load/store。IS_INT8 分支：先在 fp32 乘 scale 再转回 fp16 给 dot。
+  - **tile 表**：`build_varlen_tiles(cu_seqlens, n_q, block_m, capacity=None)` 返回
+    `(tile_seq, tile_start, tile_qlen)` 三张 int32 表（每条 seq 的 tile 数 =
+    ceil(q_len/BLOCK_M)，**不跨 sequence**）；`capacity` 给定时定长（空槽 `tile_qlen=0`
+    → kernel 里用 mask+0 次循环表达，什么都不写）。`varlen_tile_capacity(n_seq, n_tok, block_m)`
+    = `n_seq + ceil(n_tok/BLOCK_M)` 是静态图要的固定容量上界。
+  - **`paged_varlen_attn(..., tiles=None, block_q=None)`**：`block_q>1` 走 tiled kernel，
+    `block_q==1/0` 走原逐 token kernel；都不传时按 host 已知 q_lens 自动选
+    （eager：`max(q_lens) >= 64` → 64，否则 1）。**静态图不能自动选**（读 device 张量
+    `.max()` 会 host 同步）→ `static_varlen["block_q"]` 显式给（MixedBatchGraph
+    的 T≥64 桶 = 64、小桶 = 0；VerifyGraphRunner 不传 → 逐 token）。
+  - **`forward_packed`**：eager varlen 路径在 layer 循环外按 host 的 `q_lens`
+    建一次 tile 表（每层复用）；`static_varlen` 路径从 dict 取 `tiles/block_q`。
+  - **`MixedBatchGraph`**：`block_q` 字段 + 定长 tile 表静态 buffer（`tile_seq/start/qlen`
+    + pinned 副本），`set_tiles(cu)` 在 host 侧按真实 `cu_seqlens` 重填，replay 前随其它输入
+    一起异步 H2D；捕获期用捕获布局的 cu 填表（确保图里的地址/值合法）。
+- **结果（3080Ti）**：
+  - **op 级**（n_head=12 / n_kv=2 / head_dim=128 / block_size=16）：
+
+    | 场景 | 逐 token | tile64 | 加速 |
+    |---|---|---|---|
+    | 单条 seq 256（q_len=seq_len） | 0.339 ms | 0.174 ms | 1.95× |
+    | 单条 seq 512 | 1.219 ms | 0.229 ms | 5.32× |
+    | 单条 seq 1024 | 4.499 ms | 0.323 ms | **13.91×** |
+    | chunked prefill（prefix 1024，q=64） | 0.517 ms | 0.251 ms | 2.06× |
+    | chunked prefill（prefix 1024，q=256） | 1.749 ms | 0.253 ms | 6.91× |
+    | 多 seq 混合（2×512 + 2×8，packed） | 2.216 ms | 0.238 ms | 9.31× |
+
+  - **引擎级 prefill step**（Qwen2.5-1.5B-Instruct fp16，`use_cuda_graph=False`，
+    单条长 prompt，chunk = prompt_len，中位数 5 次）：
+
+    | prompt_len | 逐 token | tile64 | 加速 |
+    |---|---|---|---|
+    | 1024 | 165.3 ms | **62.6 ms** | **2.64×** |
+    | 2048 | 530.1 ms | **115.7 ms** | **4.58×** |
+
+    （op 级的 13.9× 是 attention 单算子的；引擎级还含 28 层 linear / RMSNorm /
+    SwiGLU 等，整体被摊薄到 2.6× / 4.6×。）
+  - **数值**：`tests/test_ops.py` 新增 4 例（命名 `test_paged_varlen_attn_tiled_*`）：
+    多 tile 长 q_len（200/130/5/1 + 前缀）+ GQA + 跨块、自动选型、int8 KV、
+    tile 表布局 → 3080Ti `test_ops.py` **11 passed**，全量
+    `pytest tests/ -q --deselect ...test_concurrent_throughput_beats_serial` → **95 passed**。
+  - **mixed 图（tiles）vs eager 一致性**：3 组用例（单条 1500 chunked、700+1+1+1、
+    300/300/50/20）greedy 8 token 输出逐位一致。
+- **踩坑**：
+  - `tl.dot` 要 **fp16 输入**才走 tensor core；fp32 输入会退 TF32（更慢、精度还低）。
+    所以 Q/K 加载后**不升 fp32**、不预乘 `sm_scale`（fp16 先乘 scale 可能溢出），
+    而是 `tl.dot(q, tl.trans(k)).to(fp32) * sm_scale`；`p` 转 fp16 再
+    `tl.dot(p_fp16, v_fp16)`，累加器 fp32（qk 原始分数能到 2e4，fp16 输出会 inf）。
+  - 空槽（`tile_qlen=0`）不要用 `if qlen <= 0: return`（Triton 对运行时条件 early return
+    的支持随版本不同）→ 用 `valid_m` mask + `n_blocks = tl.where(qlen > 0, ..., 0)`
+    的数据流写法：0 次循环、store mask 全 false。
+  - 静态图里的 tile 表必须**定长**（grid 在捕获时固定）；replay 只换内容。
+    `build_varlen_tiles(capacity=...)` 的 `tile_seq/start` 空槽填 0（不是 -1，保证 load 合法）。
+  - 静态图路径如果漏传 `block_q`，`paged_varlen_attn` 会走「按 device 张量自动选型」
+    → `cu[1:] - cu[:-1]` 的 `.max().item()` host 同步 → **图捕获失败**。
+    所以 `static_dict()` 里 `block_q` 无条件给（MixedBatchGraph 小桶给 0）。
+  - 引擎级基准每个 prompt_len 新建 `LLMEngine` 会 OOM（KV 池按 free_bytes×0.8 估算，
+    上一个 engine 还占着显存）→ `del engine + gc.collect() + torch.cuda.empty_cache()`。
+
 ---
 
 ## 3. 后续安排（建议顺序与验收门槛）
@@ -554,10 +653,10 @@
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **完成**（混合图 TTFT 24~38×，§2.9） | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | **完成**（中文维基 4096 token：ppl 32.35 / +7.13%，优于英文 wikitext 40.14，仍不如 512-token 中文 30.64） | 校准集需同时匹配目标域 + 内容分布 | 结果落盘 + 文档同步 |
-| 6 | O6~O9 | **O6 完成**（HTTP 共享前缀 TTFT 9~10.6× + LRU 驱逐策略，§2.11）；**O7 完成**（logprobs 真值 + tools，§2.12）；O8/O9 未做 | 按需 | — |
+| 6 | O6~O9 | **O6 完成**（HTTP 共享前缀 TTFT 9~10.6× + LRU 驱逐策略，§2.11）；**O7 完成**（logprobs 真值 + tools，§2.12）；**O8 完成**（tiled varlen kernel：引擎级 prefill 1024→2.64×、2048→4.58×，§2.13）；O9 未做 | 按需 | — |
 
 **每项完成后的固定流水线**：
-本地 `pytest tests/ -q`（当前 77 passed / 14 skipped，`test_concurrent_throughput_beats_serial`
+本地 `pytest tests/ -q`（当前 77 passed / 18 skipped，`test_concurrent_throughput_beats_serial`
 与 `test_w4a16_group_size_choice_changes_fidelity` 偶发抖动可单独重跑）→ 推送 → 3080Ti `git pull`（先清掉未跟踪的
 `benchmarks/results/*.json`）→ 跑对应 bench → 把新指标写进 `benchmarks/results/*.json`
 与 `benchmark.md` / `design.md` / `plan.md` / 本文 → commit + push。
