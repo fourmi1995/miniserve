@@ -403,7 +403,7 @@
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **分桶/上限完成**，混合 step 未做 | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | **已试**（wikitext-2 4096 token 英文校准反而更差：ppl 40.14 vs 原 30.64） | 校准集需与目标域匹配 | 结果落盘 + 文档同步 |
-| 6 | O6~O9 | 未做（O7 已完成大部分：/v1/completions、stop、/metrics、背压 429） | 按需 | — |
+| 6 | O6~O9 | O6 并发数据完成（TTFT 10.8×、peak −82%，驱逐策略未做）；O7 已完成大部分；O8/O9 未做 | 按需 | — |
 
 **每项完成后的固定流水线**：
 本地 `pytest tests/ -q`（50 passed / 13 skipped，`test_concurrent_throughput_beats_serial`
