@@ -251,9 +251,9 @@ sector；N 小的层 CTA 数不足。要赢需要 cutlass 级别的 B 经 smem +
   所以默认路径保持 Triton；要打满带宽得走 cutlass 规模的工程。
 - **TTFT 已追平 fp16（41.2 vs 42.5 ms）**：prefill 是 compute-bound，解包开销仍在，
   但比改造前（93.9 ms）已快 2.3×。
-- **显存没有降那么多**：`embed_tokens` + `lm_head`（Qwen2.5-1.5B 的 vocab 151936×1536）
-  是 fp16、没量化，占 890 MB；量化层只有 644 MB。如果连这两层也量化，
-  总权重才能到 ~1.0 GB。
+- **显存已经降到 ~1.1 GB**：`embed_tokens` + `lm_head` 都是 int8 per-row 了（O2）——
+  RTN w4a16 权重 1090.3 MB，peak 从 1750 → **1527 MB**（−223 MB），ppl 37.234 → 37.2473
+  （+0.04%）、TPOT 6.11 → 5.76 ms、吞吐 1308 → 1387 tok/s（见 `benchmark.md` §9.6）。
 - **load_s 波动大**（fp16 2.5~8.1s、w4a16 0.6~9.4s，冷缓存），不要当结论。
 - **基准环境提示**：这台机器的 GPU 上出现过第三方挖矿进程（`bzminer`），会把所有读数
   拖慢 2.6~3.3×。上表是在确认 `nvidia-smi` 干净（0% / 1MiB）后测的。

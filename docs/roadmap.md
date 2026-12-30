@@ -61,7 +61,7 @@
   **剩余方向**：改进 2（draft 相对 target 更小：0.5B vs 3B 已在跑、0.5B vs 7B/14B 待测；
   或 draft 多次前向合并成一次 q_len>1 的验证路）。
 
-### O2 · 量化 `embed_tokens` / `lm_head`（P1）—— **lm_head 部分已完成（`lm_head_int8`），embed_tokens 未做**
+### O2 · 量化 `embed_tokens` / `lm_head`（P1）—— **已完成（`lm_head_int8` + `embed_tokens_int8`）**
 
 - **问题**：w4a16 后权重峰值 1982 MB，其中线性层已量化，但 `embed_tokens` 和 `lm_head`
   仍是 fp16（各 152064×1536×2B，合计约 890 MB，占剩余权重近一半）。
@@ -76,8 +76,12 @@
   `miniserve/model/quant_loader.py`、`scripts/gptq_calibrate.py`。
 - **结果（3080Ti，2026-12-30，见 §2.7）**：`lm_head` int8 per-row 已落地并实测：
   peak 1981.1 → **1749.9 MB（−231 MB）**、TPOT 5.59 → **5.29 ms**、吞吐 1184.7 → **1233.0**；
-  ppl 37.347 → 37.234（不劣化）。**embed_tokens 仍未量化**（`embed_tokens` 是查表，
-  量化它需要 int8 表 + 解码时反量化，收益 ~233 MB，留作下一步）。
+  ppl 37.347 → 37.234（不劣化）。
+- **embed_tokens int8（2026-12-30，见 §2.10/§9.6）**：与 lm_head 同口径 per-row int8
+  （`w4a16.embed_tokens_int8.{w8,scales}`），`_embed()` 查表后按行乘 scale；`--embed-int8`
+  两个量化脚本都加了。3080Ti 实测：peak 1750 → **1527 MB（−223 MB，−12.7%）**、
+  ppl 37.234 → **37.2473（+0.04%）**、TPOT 6.11 → **5.76 ms**、吞吐 1308 → **1387 tok/s**；
+  本地单测 3 个，GPU 82 passed / 1 deselected。
 
 ### O3 · GPTQ 校准集与 ppl 评测语料太短（P2）
 
@@ -433,6 +437,25 @@
   - 拿 `max_blocks*block_size` 当 chunk 会捕获 T≈4096 巨图 → `mixed_token_buckets`
     上限 `max(chunk,64)`。
 
+### 2.10 O2 剩余 · `embed_tokens` int8 per-row 查表
+
+- **问题**：`lm_head` 量化后 `embed_tokens`（467 MB fp16，词表 152064×1536）仍是最大的 fp16
+  权重；decode 每 step 读它一遍也占带宽。
+- **改进**：per-row int8（行 = 词表条目），`w8 = round(w / (rowmax/127))`、`scale = rowmax/127`；
+  两个量化脚本加 `--embed-int8`（存 `w4a16.embed_tokens_int8.{w8,scales}`）；
+  `quant_loader` 解析；`Qwen2ForCausalLM._embed()` 查 int8 表后按行乘 scale 反量化，
+  `embed_tokens` 的 fp16 副本不再保留；`forward` 与 `forward_packed` 统一走 `_embed`。
+- **结果（3080Ti，w4a16 RTN，b8×32 token，开图）**：
+
+  | 配置 | ppl | TPOT | 吞吐 | peak |
+  |---|---|---|---|---|
+  | lm_head int8 | 37.234 | 6.11 ms | 1307.8 | 1750.1 MB |
+  | **+ embed_tokens int8** | **37.2473** | **5.76 ms** | **1387.3** | **1526.9 MB** |
+
+  **peak −223 MB（−12.7%）**、ppl +0.04%（不劣化）、吞吐 +6.1%。
+- **踩坑**：`F.embedding(ids, w8_int8)` 返回 int8 → 必须 `.to(sc.dtype)` 再乘 scale；
+  测试里 tiny 模型 qkv 的 out 维度要算对（`hidden + 2*n_kv*head_dim`，不是 `2*hidden`）。
+
 ---
 
 ## 3. 后续安排（建议顺序与验收门槛）
@@ -440,15 +463,15 @@
 | 顺序 | 项 | 状态 | 预期收益 | 验收门槛 |
 |---|---|---|---|---|
 | 1 | O1 投机消掉纠正 token 单步 / draft 更小 | **pending 拼接完成**（§2.8），未达 ≥1.0；draft 更小待测（3B 在跑） | vs 开图基线 ≥ 1.0 | `exact_match 4/4` + `speedup_vs_graph ≥ 1` |
-| 2 | O2 量化 embed / lm_head | **lm_head 完成**（§2.7），embed 未做 | 权重再 −0.23 GB（已达成） | ppl 退化 ≤ 1%，TPOT 不回退 |
+| 2 | O2 量化 embed / lm_head | **完成**（lm_head int8 + embed int8，§2.10） | 权重再 −0.23 GB（已达成） | ppl 退化 ≤ 1%（+0.04%），TPOT 不回退（6.11→5.76） |
 | 3 | O4 图分桶 + max_blocks 配置化 + 混合 step | **完成**（混合图 TTFT 24~38×，§2.9） | 启动时间 ↓，换模型免改常量 | b1/4/8/16 不回退 |
 | 4 | O5 采样批量化 | **完成**（含 temperature 档数据，§2.7） | 非 greedy TPOT 1.15× greedy | temperature 档 TPOT ≤ 1.5× greedy |
 | 5 | O3 GPTQ 校准集 / ppl 语料 | **已试**（wikitext-2 4096 token 英文校准反而更差：ppl 40.14 vs 原 30.64） | 校准集需与目标域匹配 | 结果落盘 + 文档同步 |
 | 6 | O6~O9 | O6 并发数据完成（TTFT 10.8×、peak −82%，驱逐策略未做）；O7 已完成大部分；O8/O9 未做 | 按需 | — |
 
 **每项完成后的固定流水线**：
-本地 `pytest tests/ -q`（50 passed / 13 skipped，`test_concurrent_throughput_beats_serial`
-偶发抖动可单独重跑）→ 推送 → 3080Ti `git pull`（先清掉未跟踪的
+本地 `pytest tests/ -q`（69 passed / 14 skipped，`test_concurrent_throughput_beats_serial`
+与 `test_w4a16_group_size_choice_changes_fidelity` 偶发抖动可单独重跑）→ 推送 → 3080Ti `git pull`（先清掉未跟踪的
 `benchmarks/results/*.json`）→ 跑对应 bench → 把新指标写进 `benchmarks/results/*.json`
 与 `benchmark.md` / `design.md` / `plan.md` / 本文 → commit + push。
 

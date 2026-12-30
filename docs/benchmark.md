@@ -493,6 +493,7 @@ python benchmarks/bench_speculative.py --target $M \
 | W4A16 RTN（对称 int4） | 37.3472 | **+23.69%** | 0/8 序列、40/256 token | 5.22 | 1231.6 | 1982 |
 | **W4A16 GPTQ**（group 128，512 token 校准） | **30.6374** | **+1.47%** | **2/8 序列、142/256 token** | **5.15** | **1271.5** | 1982 |
 | W4A16 RTN + **`lm_head` int8 per-row**（O2） | **37.234** | +23.33% | 0/8 序列、34/256 token | **5.29** | **1233.0** | **1749.9** |
+| W4A16 RTN + **`lm_head` + `embed_tokens` int8 per-row**（O2 完成） | **37.2473** | +23.35% | 0/8 序列 | **5.76** | **1387.3** | **1526.9** |
 | W4A16 GPTQ + **wikitext-2 4096 token**（O3） | **40.1386** | **+32.9%** | — | 5.47 | 1216.2 | 1982 |
 
 - GPTQ 把精度损失从 +23.69% 压到 **+1.47%**（16× 改善），且推理速度不变
@@ -650,7 +651,33 @@ target 一次验证 `[pending] + γ 个候选` → `VerifyGraphRunner`（1 条 s
 
 **验证**：3080Ti 全量 `pytest` **79 passed, 1 deselected**；`tests/test_cuda_graph.py` 5 passed。
 
-## 8. 原始数据索引
+### 9.6 O2 剩余：`embed_tokens` int8 per-row（查表 + 反量化）
+
+**问题**：`lm_head` 量化后 `embed_tokens`（152064×1536 fp16 ≈ 467 MB）还是 fp16，
+llm 权重里剩下最大的一块；查表是 memory-bound，读 467 MB/token 也占带宽。
+
+**实现**：与 `lm_head` 同口径的 per-row int8（行 = 词表条目）：
+- `scripts/quantize_w4a16.py` / `gptq_calibrate.py` 新增 `--embed-int8`，存
+  `w4a16.embed_tokens_int8.{w8,scales}`（`w8 int8 [vocab, hidden]`、`scales fp16 [vocab]`）；
+- `quant_loader` 解析这两个键为 `quantized["embed_tokens_int8"]`；
+- `Qwen2ForCausalLM._embed()`：`F.embedding(input_ids, w8).to(sc.dtype) * sc[input_ids].unsqueeze(-1)`；
+  量化后 `self.weights.pop("embed_tokens")`（不保留 fp16 副本，省显存）；
+  `forward` 与 `forward_packed` 的 embedding 都走它（CUDA Graph 里的 `F.embedding` 也是静态的，
+  不受影响）。
+
+**结果（3080Ti，w4a16 RTN，b8 × 32 token，走 decode CUDA Graph）**：
+
+| 配置 | ppl | TPOT (ms) | 吞吐 (tok/s) | peak (MB) |
+|---|---|---|---|---|
+| w4a16 RTN + lm_head int8 | 37.234 | 6.11 | 1307.8 | 1750.1 |
+| **+ embed_tokens int8**（O2 完成） | **37.2473（+0.04%）** | **5.76** | **1387.3** | **1526.9** |
+
+- **peak −223 MB（−12.7%）**（1750 → 1527 MB），ppl 几乎不变（37.234 → 37.2473，+0.04%）；
+- TPOT −0.35 ms、吞吐 +6.1%（权重更小，decode 读权重的带宽也降了）；
+- 本地单测 3 个（test_quant.py：int8 查表 vs 显式 dequant 逐位一致 / vs fp16 余弦 ≥0.999 /
+  整模型 forward argmax 一致率 ≥0.75）；全量本地 69 passed / 14 skipped，GPU 82 passed / 1 deselected。
+
+
 
 | 文件 | 内容 |
 |---|---|
@@ -675,5 +702,6 @@ target 一次验证 `[pending] + γ 个候选` → `VerifyGraphRunner`（1 条 s
 | `speculative.json` | 投机解码 γ=2/3/4 扫描（α / 加速比 / 逐位一致率；O1 pending 拼接版） |
 | `speculative_3b.json` | 3B target + 0.5B draft 的投机扫描（「draft 相对更小」假设验证） |
 | `quant_w4a16_lm8.json` | w4a16 RTN + `lm_head` int8 per-row（O2） |
+| `quant_w4a16_lm8e8.json` | w4a16 RTN + `lm_head` + `embed_tokens` int8 per-row（O2 完成） |
 | `sampling_greedy.json` / `sampling_top_p.json` | bench_engine greedy vs `--temperature 0.8 --top-p 0.99`（O5） |
 | `cuda_graph_mixed.json` | O4 混合 step 图化 A/B（`--no-cuda-graph-mixed` 对照，b1/4/8/16） |
