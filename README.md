@@ -9,7 +9,8 @@
 > 详细路线与每阶段的验收标准见 [docs/plan.md](docs/plan.md)，
 > 各阶段的设计取舍与踩坑记录见 [docs/design.md](docs/design.md)，
 > 基准测法与三方对照数据见 [docs/benchmark.md](docs/benchmark.md)，
-> 后续待优化清单与实验日志（问题 → 改进 → 结果）见 [docs/roadmap.md](docs/roadmap.md)。
+> 后续待优化清单与实验日志（问题 → 改进 → 结果）见 [docs/roadmap.md](docs/roadmap.md)，
+> 面试底稿与 AI Infra 学习路径见 [docs/interview_and_ai_infra_handbook.md](docs/interview_and_ai_infra_handbook.md)。
 
 ## 当前状态
 
@@ -565,10 +566,12 @@ miniserve/
 │   ├── test_cuda_graph.py     # Phase 8：捕获/重放与 eager 一致（5 用例，需 GPU）
 │   └── test_speculative.py    # Phase 9：投机解码与 target 贪心逐位一致（4 用例）
 └── docs/
-    ├── plan.md                # 完整项目计划
-    ├── design.md              # 各阶段设计取舍、踩坑与已知不足
-    ├── benchmark.md           # 基准口径、三方对照数据、复现命令
-    └── roadmap.md             # 待优化清单（问题/改进/预期/验收）+ 实验日志（问题→改进→结果）
+    ├── plan.md                              # 完整项目计划
+    ├── design.md                            # 各阶段设计取舍、踩坑与已知不足
+    ├── benchmark.md                         # 基准口径、三方对照数据、复现命令
+    ├── roadmap.md                           # 待优化清单（问题/改进/预期/验收）+ 实验日志（问题→改进→结果）
+    ├── week1_tech_summary.md                # 第 1 周技术总结（K1~K3 / Phase 0~2）
+    └── interview_and_ai_infra_handbook.md   # 面试与 AI Infra 学习手册（速查、问答、5 周学习路径）
 ```
 
 Phase 0~9 全部完成（含可选项：GPTQ 校准 / int8 KV / prefix cache / 投机解码）。
